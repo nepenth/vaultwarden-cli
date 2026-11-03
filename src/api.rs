@@ -22,6 +22,29 @@ pub struct ApiClient {
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// Vaultwarden 1.37+ requires `encryptedFor` (the authenticated user id) on
+/// cipher create and update. Older servers ignore unknown fields, so always
+/// send it when the access token has a `sub` claim.
+fn user_id_from_access_token(access_token: &str) -> Option<String> {
+    use base64::Engine as _;
+    let payload = access_token.split('.').nth(1)?;
+    let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(payload.trim_end_matches('='))
+        .ok()?;
+    let claims: Value = serde_json::from_slice(&bytes).ok()?;
+    claims.get("sub")?.as_str().map(str::to_string)
+}
+
+fn with_encrypted_for(access_token: &str, payload: &Value) -> Value {
+    let mut body = payload.clone();
+    if let Some(user_id) = user_id_from_access_token(access_token)
+        && let Some(obj) = body.as_object_mut()
+    {
+        obj.insert("encryptedFor".to_string(), Value::String(user_id));
+    }
+    body
+}
+
 fn is_loopback_host(host: &str) -> bool {
     host.eq_ignore_ascii_case("localhost")
         || host
@@ -132,10 +155,11 @@ impl ApiClient {
     }
 
     pub async fn create_cipher(&self, access_token: &str, payload: &Value) -> Result<Cipher> {
+        let payload = with_encrypted_for(access_token, payload);
         self.post_json(
             "/api/ciphers",
             access_token,
-            payload,
+            &payload,
             "cipher create",
             "Cipher create",
             "Failed to parse cipher create response",
@@ -149,10 +173,11 @@ impl ApiClient {
         cipher_id: &str,
         payload: &Value,
     ) -> Result<Cipher> {
+        let payload = with_encrypted_for(access_token, payload);
         self.put_json(
             &format!("/api/ciphers/{}", cipher_id),
             access_token,
-            payload,
+            &payload,
             "cipher update",
             "Cipher update",
             "Failed to parse cipher update response",
@@ -166,8 +191,9 @@ impl ApiClient {
         payload: &Value,
         collection_ids: &[String],
     ) -> Result<Cipher> {
+        let cipher = with_encrypted_for(access_token, payload);
         let body = json!({
-            "cipher": payload,
+            "cipher": cipher,
             "collectionIds": collection_ids
         });
 
