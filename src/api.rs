@@ -75,9 +75,15 @@ impl ApiClient {
             anyhow::bail!("Server URL must not include embedded credentials");
         }
 
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.insert(
+            "Bitwarden-Client-Version",
+            reqwest::header::HeaderValue::from_static("2026.10.1"),
+        );
         let client = Client::builder()
             .connect_timeout(CONNECT_TIMEOUT)
             .timeout(REQUEST_TIMEOUT)
+            .default_headers(headers)
             .build()
             .context("Failed to create HTTP client")?;
 
