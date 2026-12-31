@@ -12,9 +12,7 @@ on:
       - completed
 
 permissions:
-  checks: read
-  contents: write
-  pull-requests: write
+  contents: read
 
 jobs:
   enable-auto-merge:
@@ -22,6 +20,10 @@ jobs:
     outputs:
       pr_url: ${{ steps.pr.outputs.url }}
     runs-on: ubuntu-latest
+    permissions:
+      checks: read
+      contents: write
+      pull-requests: write
     steps:
       - name: Resolve eligible Dependabot PR
         id: pr
@@ -73,8 +75,8 @@ jobs:
           if checks_output="$(gh pr checks "$PR_NUMBER" --required 2>&1)"; then
             echo "passed=true" >> "$GITHUB_OUTPUT"
           elif echo "$checks_output" | grep -q "no required checks reported"; then
-            echo "No required checks configured for this PR; treating as pass for automerge gating."
-            echo "passed=true" >> "$GITHUB_OUTPUT"
+            echo "No required checks reported; required checks must be configured before auto-merge. Failing closed." >&2
+            echo "passed=false" >> "$GITHUB_OUTPUT"
           else
             echo "passed=false" >> "$GITHUB_OUTPUT"
           fi
@@ -146,7 +148,7 @@ jobs:
     steps:
       - name: Post failed dependabot PR notification to Slack
         if: ${{ env.SLACK_BOT_TOKEN != '' && env.SLACK_CHANNEL_ID != '' }}
-        uses: slackapi/slack-github-action@v3.0.1
+        uses: slackapi/slack-github-action@af78098f536edbc4de71162a307590698245be95 # v3.0.1
         with:
           method: chat.postMessage
           token: ${{ secrets.SLACK_BOT_TOKEN }}

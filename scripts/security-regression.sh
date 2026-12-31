@@ -2,6 +2,8 @@
 set -euo pipefail
 
 cargo test --test agent_first_cli
+cargo test --test write_api_contract
+cargo test --lib
 
 help_output="$(cargo run --quiet -- --help)"
 login_help_output="$(cargo run --quiet -- login --help)"

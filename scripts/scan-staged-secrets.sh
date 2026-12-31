@@ -18,7 +18,10 @@ report_issue() {
 
 looks_like_template() {
   local value="$1"
-  [[ "$value" =~ (^|/|\.)(example|examples|sample|samples|template|templates|fixture|fixtures|testdata|mock)(/|\.|_|-|$) ]]
+  local lowered_value
+
+  lowered_value="$(printf '%s' "$value" | tr '[:upper:]' '[:lower:]')"
+  [[ "$lowered_value" == *.example || "$lowered_value" == *.sample || "$lowered_value" == *.template ]]
 }
 
 check_filename_risk() {
@@ -74,7 +77,7 @@ scan_file_contents() {
   while IFS=: read -r line_no line; do
     lowered_line="$(printf '%s' "$line" | tr '[:upper:]' '[:lower:]')"
     case "$lowered_line" in
-      *example*|*sample*|*template*|*placeholder*|*changeme*|*dummy*|*fake*|*todo*|*your_*|*your-*|*\<*|*\$\{*|*secrets-ignore* )
+      *secrets-ignore*|*placeholder*|*changeme*|*your_*|*your-*|*\<*|*\$\{* )
         continue
         ;;
     esac
