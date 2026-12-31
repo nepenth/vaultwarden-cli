@@ -8,14 +8,32 @@ use pbkdf2::pbkdf2_hmac;
 use rsa::{Oaep, RsaPrivateKey, pkcs8::DecodePrivateKey};
 use sha1::Sha1;
 use sha2::Sha256;
+use std::fmt;
+use zeroize::{Zeroize, Zeroizing};
 
 type Aes256CbcDec = cbc::Decryptor<aes::Aes256>;
 type Aes256CbcEnc = cbc::Encryptor<aes::Aes256>;
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct CryptoKeys {
     pub enc_key: Vec<u8>,
     pub mac_key: Vec<u8>,
+}
+
+impl fmt::Debug for CryptoKeys {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CryptoKeys")
+            .field("enc_key", &"[REDACTED]")
+            .field("mac_key", &"[REDACTED]")
+            .finish()
+    }
+}
+
+impl Drop for CryptoKeys {
+    fn drop(&mut self) {
+        self.enc_key.zeroize();
+        self.mac_key.zeroize();
+    }
 }
 
 impl CryptoKeys {
@@ -39,28 +57,33 @@ impl CryptoKeys {
             anyhow::bail!("IV must be 16 bytes, got {}", iv.len());
         }
 
-        let mut buf = plaintext.to_vec();
+        let mut buf = Zeroizing::new(plaintext.to_vec());
         let msg_len = buf.len();
         buf.resize(msg_len + 16, 0);
 
-        let ciphertext = Aes256CbcEnc::new_from_slices(&self.enc_key, iv)
-            .map_err(|e| anyhow::anyhow!("AES init failed: {}", e))?
-            .encrypt_padded_mut::<Pkcs7>(&mut buf, msg_len)
-            .map_err(|e| anyhow::anyhow!("AES encrypt failed: {}", e))?
-            .to_vec();
+        let ciphertext_len = {
+            let ciphertext = Aes256CbcEnc::new_from_slices(&self.enc_key, iv)
+                .map_err(|e| anyhow::anyhow!("AES init failed: {}", e))?
+                .encrypt_padded_mut::<Pkcs7>(buf.as_mut_slice(), msg_len)
+                .map_err(|e| anyhow::anyhow!("AES encrypt failed: {}", e))?;
+            ciphertext.len()
+        };
+        buf.truncate(ciphertext_len);
 
         let mut hmac = Hmac::<Sha256>::new_from_slice(&self.mac_key)
             .map_err(|e| anyhow::anyhow!("HMAC init failed: {}", e))?;
         hmac.update(iv);
-        hmac.update(&ciphertext);
+        hmac.update(buf.as_slice());
         let mac = hmac.finalize().into_bytes();
 
-        Ok(format!(
+        let encrypted = format!(
             "2.{}|{}|{}",
             BASE64.encode(iv),
-            BASE64.encode(&ciphertext),
+            BASE64.encode(buf.as_slice()),
             BASE64.encode(mac)
-        ))
+        );
+        buf.zeroize();
+        Ok(encrypted)
     }
 
     /// Derive the master key from password and email using PBKDF2
@@ -76,6 +99,24 @@ impl CryptoKeys {
         master_key
     }
 
+    /// Validate a PBKDF2 iteration count before using it for key derivation.
+    pub fn validate_kdf_iterations(iterations: u32) -> Result<u32> {
+        if iterations == 0 {
+            anyhow::bail!("KDF iterations must be greater than zero");
+        }
+        Ok(iterations)
+    }
+
+    /// Derive a master key after validating the PBKDF2 iteration count.
+    pub fn derive_master_key_checked(
+        password: &str,
+        email: &str,
+        iterations: u32,
+    ) -> Result<Vec<u8>> {
+        let iterations = Self::validate_kdf_iterations(iterations)?;
+        Ok(Self::derive_master_key(password, email, iterations))
+    }
+
     /// Stretch the master key using HKDF-Expand to get encryption and MAC keys
     /// Note: Bitwarden uses HKDF-Expand directly with the master key as PRK,
     /// skipping the HKDF-Extract step
@@ -84,18 +125,21 @@ impl CryptoKeys {
         let hk = Hkdf::<Sha256>::from_prk(master_key)
             .map_err(|e| anyhow::anyhow!("HKDF PRK init failed: {}", e))?;
 
-        let mut enc_key = [0u8; 32];
-        hk.expand(b"enc", &mut enc_key)
+        let mut enc_key = Zeroizing::new([0u8; 32]);
+        hk.expand(b"enc", &mut enc_key[..])
             .map_err(|e| anyhow::anyhow!("HKDF expand failed: {}", e))?;
 
-        let mut mac_key = [0u8; 32];
-        hk.expand(b"mac", &mut mac_key)
+        let mut mac_key = Zeroizing::new([0u8; 32]);
+        hk.expand(b"mac", &mut mac_key[..])
             .map_err(|e| anyhow::anyhow!("HKDF expand failed: {}", e))?;
 
-        Ok(Self {
+        let keys = Self {
             enc_key: enc_key.to_vec(),
             mac_key: mac_key.to_vec(),
-        })
+        };
+        enc_key.zeroize();
+        mac_key.zeroize();
+        Ok(keys)
     }
 
     /// Create keys from the decrypted symmetric key (64 bytes: 32 enc + 32 mac)
@@ -119,16 +163,18 @@ impl CryptoKeys {
 
         let enc_type: u8 = enc_type.parse().context("Invalid encryption type")?;
 
-        let ciphertext = BASE64
-            .decode(data)
-            .context("Failed to decode RSA ciphertext")?;
+        let ciphertext = Zeroizing::new(
+            BASE64
+                .decode(data)
+                .context("Failed to decode RSA ciphertext")?,
+        );
 
         match enc_type {
             4 => private_key
-                .decrypt(Oaep::<Sha1>::new(), &ciphertext)
+                .decrypt(Oaep::<Sha1>::new(), ciphertext.as_slice())
                 .map_err(|e| anyhow::anyhow!("RSA-OAEP decryption failed: {}", e)),
             6 => private_key
-                .decrypt(Oaep::<Sha256>::new(), &ciphertext)
+                .decrypt(Oaep::<Sha256>::new(), ciphertext.as_slice())
                 .map_err(|e| anyhow::anyhow!("RSA-OAEP decryption failed: {}", e)),
             _ => anyhow::bail!("Unsupported RSA encryption type: {}", enc_type),
         }
@@ -136,15 +182,15 @@ impl CryptoKeys {
 
     /// Decrypt the user's RSA private key using their symmetric key
     pub fn decrypt_private_key(&self, encrypted_private_key: &str) -> Result<RsaPrivateKey> {
-        let decrypted_der = self.decrypt(encrypted_private_key)?;
-        RsaPrivateKey::from_pkcs8_der(&decrypted_der)
+        let decrypted_der = Zeroizing::new(self.decrypt(encrypted_private_key)?);
+        RsaPrivateKey::from_pkcs8_der(decrypted_der.as_slice())
             .map_err(|e| anyhow::anyhow!("Failed to parse RSA private key: {}", e))
     }
 
     /// Decrypt an organization key using RSA
     pub fn decrypt_org_key(encrypted_org_key: &str, private_key: &RsaPrivateKey) -> Result<Self> {
-        let decrypted = Self::decrypt_rsa(encrypted_org_key, private_key)?;
-        Self::from_symmetric_key(&decrypted)
+        let decrypted = Zeroizing::new(Self::decrypt_rsa(encrypted_org_key, private_key)?);
+        Self::from_symmetric_key(decrypted.as_slice())
     }
 
     /// Decrypt the user's encrypted symmetric key using the stretched master key
@@ -153,14 +199,14 @@ impl CryptoKeys {
         let stretched = Self::stretch_master_key(master_key)?;
 
         // Decrypt the symmetric key
-        let decrypted = stretched.decrypt(encrypted_key)?;
+        let decrypted = Zeroizing::new(stretched.decrypt(encrypted_key)?);
 
         // The decrypted value should be 64 bytes (32 enc + 32 mac)
-        Self::from_symmetric_key(&decrypted)
+        Self::from_symmetric_key(decrypted.as_slice())
     }
 
     /// Decrypt a Bitwarden encrypted string
-    /// Format: type.iv|ciphertext|mac  or  type.iv|ciphertext (for older items)
+    /// Format: type.iv|ciphertext|mac
     pub fn decrypt(&self, encrypted: &str) -> Result<Vec<u8>> {
         // Parse the encrypted string
         let (enc_type, data) = encrypted
@@ -175,43 +221,49 @@ impl CryptoKeys {
         }
 
         let parts: Vec<&str> = data.split('|').collect();
-        if parts.len() < 2 {
-            anyhow::bail!("Invalid encrypted data format");
+        if parts.len() != 3 {
+            anyhow::bail!("Invalid encrypted data format: expected exactly iv|ciphertext|mac");
         }
 
-        let iv = BASE64.decode(parts[0]).context("Failed to decode IV")?;
-        let ciphertext = BASE64
-            .decode(parts[1])
-            .context("Failed to decode ciphertext")?;
+        let iv = Zeroizing::new(BASE64.decode(parts[0]).context("Failed to decode IV")?);
+        let mut buf = Zeroizing::new(
+            BASE64
+                .decode(parts[1])
+                .context("Failed to decode ciphertext")?,
+        );
+        let mac = Zeroizing::new(BASE64.decode(parts[2]).context("Failed to decode MAC")?);
 
-        // Verify MAC if present
-        if parts.len() >= 3 {
-            let mac = BASE64.decode(parts[2]).context("Failed to decode MAC")?;
+        // Always authenticate the ciphertext before attempting AES decryption.
+        let mut hmac = Hmac::<Sha256>::new_from_slice(&self.mac_key)
+            .map_err(|e| anyhow::anyhow!("HMAC init failed: {}", e))?;
+        hmac.update(iv.as_slice());
+        hmac.update(buf.as_slice());
+        hmac.verify_slice(mac.as_slice())
+            .map_err(|_| anyhow::anyhow!("MAC verification failed"))?;
 
-            // Calculate expected MAC
-            let mut hmac = Hmac::<Sha256>::new_from_slice(&self.mac_key)
-                .map_err(|e| anyhow::anyhow!("HMAC init failed: {}", e))?;
-            hmac.update(&iv);
-            hmac.update(&ciphertext);
-
-            hmac.verify_slice(&mac)
-                .map_err(|_| anyhow::anyhow!("MAC verification failed"))?;
-        }
-
-        // Decrypt
-        let mut buf = ciphertext.clone();
-        let decrypted = Aes256CbcDec::new_from_slices(&self.enc_key, &iv)
-            .map_err(|e| anyhow::anyhow!("AES init failed: {}", e))?
-            .decrypt_padded_mut::<Pkcs7>(&mut buf)
-            .map_err(|e| anyhow::anyhow!("AES decrypt failed: {}", e))?;
-
-        Ok(decrypted.to_vec())
+        let decrypted_len = {
+            let decrypted = Aes256CbcDec::new_from_slices(&self.enc_key, iv.as_slice())
+                .map_err(|e| anyhow::anyhow!("AES init failed: {}", e))?
+                .decrypt_padded_mut::<Pkcs7>(buf.as_mut_slice())
+                .map_err(|e| anyhow::anyhow!("AES decrypt failed: {}", e))?;
+            decrypted.len()
+        };
+        buf.truncate(decrypted_len);
+        let decrypted = buf.to_vec();
+        buf.zeroize();
+        Ok(decrypted)
     }
 
     /// Decrypt to string
     pub fn decrypt_to_string(&self, encrypted: &str) -> Result<String> {
-        let decrypted = self.decrypt(encrypted)?;
-        String::from_utf8(decrypted).context("Decrypted data is not valid UTF-8")
+        let mut decrypted = Zeroizing::new(self.decrypt(encrypted)?);
+        let decoded = String::from_utf8(decrypted.to_vec()).map_err(|error| {
+            let mut bytes = error.into_bytes();
+            bytes.zeroize();
+            anyhow::anyhow!("Decrypted data is not valid UTF-8")
+        })?;
+        decrypted.zeroize();
+        Ok(decoded)
     }
 }
 
@@ -559,6 +611,63 @@ pub(crate) mod tests {
         let keys = CryptoKeys::decrypt_symmetric_key(&master_key, &encrypted_key).unwrap();
         assert_eq!(keys.enc_key, vec![0x42u8; 32]);
         assert_eq!(keys.mac_key, vec![0x43u8; 32]);
+    }
+
+    #[test]
+    fn test_decrypt_rejects_mac_less_ciphertext() {
+        let keys = CryptoKeys {
+            enc_key: vec![0x42; 32],
+            mac_key: vec![0x43; 32],
+        };
+        let encrypted = keys.encrypt_with_iv(b"secret", &[0u8; 16]).unwrap();
+        let mac_less = encrypted.split('|').take(2).collect::<Vec<_>>().join("|");
+
+        assert!(keys.decrypt(&mac_less).is_err());
+    }
+
+    #[test]
+    fn test_decrypt_rejects_extra_segment() {
+        let keys = CryptoKeys {
+            enc_key: vec![0x42; 32],
+            mac_key: vec![0x43; 32],
+        };
+        let encrypted = keys.encrypt_with_iv(b"secret", &[0u8; 16]).unwrap();
+        let with_extra_segment = format!("{}|junk", encrypted);
+
+        assert!(keys.decrypt(&with_extra_segment).is_err());
+    }
+
+    #[test]
+    fn test_debug_redacts_keys() {
+        let keys = CryptoKeys {
+            enc_key: vec![0xde, 0xad, 0xbe, 0xef],
+            mac_key: vec![0xca, 0xfe, 0xba, 0xbe],
+        };
+        let debug = format!("{:?}", keys);
+
+        assert!(debug.contains("[REDACTED]"));
+        assert!(!debug.contains("222, 173, 190, 239"));
+        assert!(!debug.contains("202, 254, 186, 190"));
+        assert!(!debug.contains("deadbeef"));
+        assert!(!debug.contains("cafebabe"));
+    }
+
+    #[test]
+    fn test_validate_kdf_iterations() {
+        assert!(CryptoKeys::validate_kdf_iterations(0).is_err());
+        assert_eq!(CryptoKeys::validate_kdf_iterations(100000).unwrap(), 100000);
+    }
+
+    #[test]
+    fn test_derive_master_key_checked() {
+        let iterations = 1000;
+        let expected = CryptoKeys::derive_master_key("password", "test@example.com", iterations);
+        let actual =
+            CryptoKeys::derive_master_key_checked("password", "test@example.com", iterations)
+                .unwrap();
+
+        assert_eq!(actual, expected);
+        assert!(CryptoKeys::derive_master_key_checked("password", "test@example.com", 0).is_err());
     }
 
     pub(crate) mod test_helpers {
