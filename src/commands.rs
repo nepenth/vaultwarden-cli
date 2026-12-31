@@ -11,9 +11,10 @@ use crate::api::{ApiClient, ApiErrorDetail};
 use crate::config::Config;
 use crate::crypto::CryptoKeys;
 use crate::models::{
-    Cipher, CipherOutput, CipherType, FieldOutput, WriteCipherPayload, WriteCommandErrorBody,
-    WriteCommandErrorEnvelope, WriteCommandSuccess, WriteInputV1,
+    CardOutput, Cipher, CipherOutput, CipherType, FieldOutput, IdentityOutput, WriteCipherPayload,
+    WriteCommandErrorBody, WriteCommandErrorEnvelope, WriteCommandSuccess, WriteInputV1,
 };
+use zeroize::Zeroize;
 
 #[derive(Debug, thiserror::Error)]
 #[error("write command failed")]
@@ -21,11 +22,89 @@ pub struct WriteCliError {
     pub json: String,
 }
 
+const MAX_ERROR_MESSAGE_BYTES: usize = 512;
+const DANGEROUS_ENV_VARS: &[&str] = &[
+    "PATH",
+    "LD_PRELOAD",
+    "LD_LIBRARY_PATH",
+    "LD_AUDIT",
+    "DYLD_INSERT_LIBRARIES",
+    "DYLD_LIBRARY_PATH",
+    "DYLD_FRAMEWORK_PATH",
+    "BASH_ENV",
+    "ENV",
+    "IFS",
+    "SHELLOPTS",
+    "PS4",
+    "NODE_OPTIONS",
+    "PYTHONSTARTUP",
+    "PYTHONPATH",
+    "RUBYOPT",
+    "PERL5OPT",
+    "GIT_SSH_COMMAND",
+    "GIT_EXEC_PATH",
+    "HOME",
+    "XDG_CONFIG_HOME",
+    "VAULTWARDEN_PROFILE",
+];
+
 fn unix_now() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .expect("system clock is before UNIX epoch")
+        .unwrap_or_default()
         .as_secs() as i64
+}
+
+fn sanitize_error_message(message: &str) -> String {
+    let mut redacted = String::with_capacity(message.len());
+    let mut remaining = message;
+
+    loop {
+        let lowercase = remaining.to_ascii_lowercase();
+        let Some(index) = lowercase.find("bearer") else {
+            redacted.push_str(remaining);
+            break;
+        };
+        let after_bearer = index + "bearer".len();
+        let whitespace_len = remaining[after_bearer..]
+            .chars()
+            .take_while(|ch| ch.is_whitespace())
+            .map(char::len_utf8)
+            .sum::<usize>();
+
+        if whitespace_len == 0 {
+            redacted.push_str(&remaining[..after_bearer]);
+            remaining = &remaining[after_bearer..];
+            continue;
+        }
+
+        let token_start = after_bearer + whitespace_len;
+        redacted.push_str(&remaining[..token_start]);
+        let token = &remaining[token_start..];
+        let token_len = token
+            .find(|ch: char| ch.is_whitespace())
+            .unwrap_or(token.len());
+        redacted.push_str("[REDACTED]");
+        remaining = &token[token_len..];
+    }
+
+    let mut sanitized = String::with_capacity(redacted.len());
+    for ch in redacted.chars() {
+        if ch.is_control() {
+            sanitized.extend(ch.escape_default());
+        } else {
+            sanitized.push(ch);
+        }
+    }
+
+    if sanitized.len() > MAX_ERROR_MESSAGE_BYTES {
+        let mut end = MAX_ERROR_MESSAGE_BYTES;
+        while !sanitized.is_char_boundary(end) {
+            end -= 1;
+        }
+        sanitized.truncate(end);
+    }
+    sanitized
 }
 
 fn make_write_error(
@@ -34,11 +113,12 @@ fn make_write_error(
     retryable: bool,
     action: &str,
 ) -> anyhow::Error {
+    let message = sanitize_error_message(&message.into());
     let envelope = WriteCommandErrorEnvelope {
         ok: false,
         error: WriteCommandErrorBody {
             code: code.to_string(),
-            message: message.into(),
+            message,
             retryable,
             action: action.to_string(),
         },
@@ -159,7 +239,7 @@ pub async fn login(
     profile: &str,
     server: Option<String>,
     client_id: Option<String>,
-    client_secret: Option<String>,
+    client_secret: Option<&str>,
 ) -> Result<()> {
     let _lock = Config::acquire_profile_lock(profile)?;
     let mut config = Config::load(profile)?;
@@ -170,23 +250,40 @@ pub async fn login(
     let client_id = client_id
         .or_else(|| config.client_id.clone())
         .context("Client ID is required. Use --client-id or VAULTWARDEN_CLIENT_ID.")?;
-    let client_secret = client_secret
-        .context("Client secret is required. Use --client-secret or VAULTWARDEN_CLIENT_SECRET.")?;
+    let client_secret =
+        client_secret.context("Client secret is required. Use --client-secret-stdin.")?;
 
     let api = ApiClient::new(&server)?;
-    let token_response = api.login(&client_id, &client_secret).await?;
+    let token_response = api.login(&client_id, client_secret).await?;
 
-    let expiry = unix_now() + token_response.expires_in;
+    if token_response.expires_in <= 0 {
+        anyhow::bail!("Token response expires_in must be greater than zero");
+    }
+    if let Some(kdf) = token_response.kdf
+        && kdf != 0
+    {
+        anyhow::bail!(
+            "Unsupported token kdf {kdf}: only PBKDF2-SHA256 (kdf=0) is supported, not Argon2id"
+        );
+    }
+    if token_response.kdf_iterations == Some(0) {
+        anyhow::bail!("Token response kdf_iterations must be greater than zero");
+    }
+
+    let expiry = unix_now().saturating_add(token_response.expires_in);
+    let sync_response = api.sync(&token_response.access_token).await?;
+    let encrypted_key = token_response
+        .key
+        .clone()
+        .or_else(|| sync_response.profile.key.clone());
 
     config.server = Some(server);
     config.client_id = Some(client_id);
     config.access_token = Some(token_response.access_token.clone());
-    config.refresh_token = token_response.refresh_token;
+    config.refresh_token = token_response.refresh_token.clone();
     config.token_expiry = Some(expiry);
-    config.encrypted_key = token_response.key;
+    config.encrypted_key = encrypted_key;
     config.kdf_iterations = token_response.kdf_iterations;
-
-    let sync_response = api.sync(&token_response.access_token).await?;
     config.email = Some(sync_response.profile.email.clone());
     config.encrypted_private_key = sync_response.profile.private_key.clone();
 
@@ -234,7 +331,8 @@ pub async fn status(profile: &str) -> Result<()> {
     let config = Config::load(profile)?;
 
     let now = unix_now();
-    let token_expired = config.token_expiry.is_some_and(|expiry| expiry <= now);
+    let token_expired =
+        config.is_logged_in() && config.token_expiry.is_none_or(|expiry| expiry <= now);
 
     println!(
         "{}",
@@ -255,7 +353,7 @@ pub async fn status(profile: &str) -> Result<()> {
 fn required_password(password: Option<&str>) -> Result<&str> {
     password
         .filter(|p| !p.trim().is_empty())
-        .context("Master password is required. Use --password or VAULTWARDEN_PASSWORD.")
+        .context("Master password is required. Use --password-stdin.")
 }
 
 async fn ensure_valid_token(profile: &str, config: &mut Config) -> Result<String> {
@@ -267,22 +365,38 @@ async fn ensure_valid_token(profile: &str, config: &mut Config) -> Result<String
     let now = unix_now();
 
     if let Some(expiry) = config.token_expiry
-        && now >= expiry - 60
+        && now >= expiry.saturating_sub(60)
     {
-        if let Some(refresh_token) = &config.refresh_token {
-            let api = ApiClient::from_config(config)?;
-            match api.refresh_token(refresh_token).await {
+        if config.refresh_token.is_some() {
+            let mut refresh_token = config
+                .refresh_token
+                .clone()
+                .context("Refresh token missing while refreshing")?;
+            let refresh_result = async {
+                let api = ApiClient::from_config(config)?;
+                api.refresh_token(&refresh_token).await
+            }
+            .await;
+            refresh_token.zeroize();
+
+            match refresh_result {
                 Ok(token_response) => {
-                    let new_expiry = now + token_response.expires_in;
+                    if token_response.expires_in <= 0 {
+                        anyhow::bail!("Refreshed token expires_in must be greater than zero");
+                    }
+                    let new_expiry = now.saturating_add(token_response.expires_in);
                     config.access_token = Some(token_response.access_token.clone());
-                    config.refresh_token = token_response.refresh_token;
+                    if token_response.refresh_token.is_some() {
+                        config.refresh_token = token_response.refresh_token.clone();
+                    }
                     config.token_expiry = Some(new_expiry);
                     config.save(profile)?;
-                    return Ok(token_response.access_token);
+                    return Ok(token_response.access_token.clone());
                 }
-                Err(_) => {
+                Err(err) => {
+                    let detail = sanitize_error_message(&format!("{err:#}"));
                     anyhow::bail!(
-                        "Token expired and refresh failed. Run login with client credentials again."
+                        "Token expired and refresh failed: {detail}. Run login with client credentials again."
                     );
                 }
             }
@@ -305,19 +419,29 @@ fn derive_runtime_keys(config: &Config, password: &str) -> Result<RuntimeKeys> {
         .context("Encrypted key missing from profile. Run login again.")?;
 
     let iterations = config.kdf_iterations.unwrap_or(600000);
-    let master_key = CryptoKeys::derive_master_key(password, email, iterations);
-    let user = CryptoKeys::decrypt_symmetric_key(&master_key, encrypted_key)
-        .context("Failed to decrypt vault key. Check master password.")?;
+    if iterations == 0 {
+        anyhow::bail!("KDF iterations must be greater than zero");
+    }
+    let mut master_key = CryptoKeys::derive_master_key(password, email, iterations);
+    let decrypted_user = CryptoKeys::decrypt_symmetric_key(&master_key, encrypted_key);
+    master_key.zeroize();
+    let user = decrypted_user.context("Failed to decrypt vault key. Check master password.")?;
 
     let mut org = HashMap::new();
 
-    if let Some(encrypted_private_key) = &config.encrypted_private_key
-        && let Ok(private_key) = user.decrypt_private_key(encrypted_private_key)
-    {
+    if !config.org_keys.is_empty() {
+        let encrypted_private_key = config
+            .encrypted_private_key
+            .as_ref()
+            .context("Encrypted private key missing; cannot decrypt organization keys")?;
+        let private_key = user
+            .decrypt_private_key(encrypted_private_key)
+            .context("Failed to decrypt private key for organization keys")?;
+
         for (org_id, encrypted_org_key) in &config.org_keys {
-            if let Ok(org_keys) = CryptoKeys::decrypt_org_key(encrypted_org_key, &private_key) {
-                org.insert(org_id.clone(), org_keys);
-            }
+            let org_keys = CryptoKeys::decrypt_org_key(encrypted_org_key, &private_key)
+                .with_context(|| format!("Failed to decrypt key for organization {org_id}"))?;
+            org.insert(org_id.clone(), org_keys);
         }
     }
 
@@ -345,17 +469,27 @@ async fn load_sync_context(profile: &str, password: Option<&str>) -> Result<Sync
 }
 
 fn resolve_org_id(profile: &crate::models::Profile, org_filter: &str) -> Result<String> {
-    let matched = profile.organizations.iter().find(|o| {
-        o.id == org_filter
-            || o.name
-                .as_deref()
-                .is_some_and(|n| n.eq_ignore_ascii_case(org_filter))
-    });
+    let matches: Vec<_> = profile
+        .organizations
+        .iter()
+        .filter(|organization| {
+            organization.id == org_filter
+                || organization
+                    .name
+                    .as_deref()
+                    .is_some_and(|name| name.eq_ignore_ascii_case(org_filter))
+        })
+        .collect();
 
-    Ok(matched
-        .with_context(|| format!("Organization '{}' not found", org_filter))?
-        .id
-        .clone())
+    match matches.len() {
+        0 => anyhow::bail!("Organization '{}' not found", org_filter),
+        1 => Ok(matches[0].id.clone()),
+        count => anyhow::bail!(
+            "Organization '{}' matched {} organizations; narrow the selector",
+            org_filter,
+            count
+        ),
+    }
 }
 
 fn resolve_collection_id(
@@ -364,29 +498,38 @@ fn resolve_collection_id(
     collection_filter: &str,
     org_id_filter: Option<&str>,
 ) -> Result<String> {
-    if let Some(c) = collections.iter().find(|c| c.id == collection_filter) {
-        return Ok(c.id.clone());
-    }
-
-    for col in collections {
-        if let Some(oid) = org_id_filter
-            && col.organization_id != oid
-        {
+    let mut matches = Vec::new();
+    for collection in collections {
+        if org_id_filter.is_some_and(|org_id| collection.organization_id != org_id) {
             continue;
         }
 
-        let Some(keys) = runtime_keys.org.get(&col.organization_id) else {
-            continue;
-        };
-
-        if let Ok(name) = keys.decrypt_to_string(&col.name)
-            && name.eq_ignore_ascii_case(collection_filter)
-        {
-            return Ok(col.id.clone());
+        let keys = runtime_keys
+            .org
+            .get(&collection.organization_id)
+            .with_context(|| {
+                format!(
+                    "Collection key unavailable for organization {}",
+                    collection.organization_id
+                )
+            })?;
+        let name = keys
+            .decrypt_to_string(&collection.name)
+            .with_context(|| format!("Failed to decrypt collection {} name", collection.id))?;
+        if collection.id == collection_filter || name.eq_ignore_ascii_case(collection_filter) {
+            matches.push(collection);
         }
     }
 
-    anyhow::bail!("Collection '{}' not found", collection_filter)
+    match matches.len() {
+        0 => anyhow::bail!("Collection '{}' not found", collection_filter),
+        1 => Ok(matches[0].id.clone()),
+        count => anyhow::bail!(
+            "Collection '{}' matched {} collections; narrow the selector",
+            collection_filter,
+            count
+        ),
+    }
 }
 
 fn cipher_matches_filters(
@@ -443,50 +586,120 @@ fn try_decrypt(keys: &CryptoKeys, encrypted: Option<&str>) -> Result<Option<Stri
 
 fn decrypt_cipher(cipher: &Cipher, keys: &CryptoKeys) -> Result<CipherOutput> {
     let name = cipher.get_name().context("Cipher has no name")?;
-    let decrypted_name = keys.decrypt_to_string(name)?;
+    let decrypted_name = keys
+        .decrypt_to_string(name)
+        .with_context(|| format!("Failed to decrypt name for cipher {}", cipher.id))?;
 
-    let decrypted_username = try_decrypt(keys, cipher.get_username())?;
-    let decrypted_password = try_decrypt(keys, cipher.get_password())?;
-    let decrypted_uri = try_decrypt(keys, cipher.get_uri())?;
-    let decrypted_notes = try_decrypt(keys, cipher.get_notes())?;
+    let decrypted_username =
+        try_decrypt(keys, cipher.get_username()).context("Failed to decrypt cipher username")?;
+    let decrypted_password =
+        try_decrypt(keys, cipher.get_password()).context("Failed to decrypt cipher password")?;
+    let decrypted_uri =
+        try_decrypt(keys, cipher.get_uri()).context("Failed to decrypt cipher URI")?;
+    let decrypted_notes =
+        try_decrypt(keys, cipher.get_notes()).context("Failed to decrypt cipher notes")?;
+    let decrypted_folder_id = try_decrypt(keys, cipher.folder_id.as_deref())
+        .context("Failed to decrypt cipher folder ID")?;
+    let decrypted_totp =
+        try_decrypt(keys, cipher.get_totp()).context("Failed to decrypt cipher TOTP")?;
 
-    let decrypted_fields = cipher.get_fields().map(|fields| {
-        fields
-            .iter()
-            .filter_map(|f| {
-                let name = f
-                    .name
-                    .as_ref()
-                    .and_then(|n| keys.decrypt_to_string(n).ok())?;
-                let value = f
-                    .value
-                    .as_ref()
-                    .and_then(|v| keys.decrypt_to_string(v).ok())
-                    .unwrap_or_default();
-                Some(FieldOutput {
-                    name,
-                    value,
-                    hidden: f.r#type == 1,
+    let decrypted_fields = cipher
+        .get_fields()
+        .map(|fields| {
+            fields
+                .iter()
+                .map(|field| {
+                    let name = field
+                        .name
+                        .as_deref()
+                        .context("Cipher field is missing a name")?;
+                    let name = keys
+                        .decrypt_to_string(name)
+                        .context("Failed to decrypt cipher field name")?;
+                    let value = match field.value.as_deref() {
+                        Some(value) => keys
+                            .decrypt_to_string(value)
+                            .context("Failed to decrypt cipher field value")?,
+                        None => String::new(),
+                    };
+                    Ok(FieldOutput {
+                        name,
+                        value,
+                        hidden: field.r#type == 1,
+                    })
                 })
-            })
-            .collect()
-    });
+                .collect::<Result<Vec<_>>>()
+        })
+        .transpose()?;
 
-    let ssh_public_key = cipher
-        .ssh_key
+    let card = cipher
+        .card
         .as_ref()
-        .and_then(|s| s.public_key.as_deref())
-        .and_then(|k| keys.decrypt_to_string(k).ok());
-    let ssh_private_key = cipher
-        .ssh_key
+        .map(|card| -> Result<CardOutput> {
+            Ok(CardOutput {
+                cardholder_name: try_decrypt(keys, card.cardholder_name.as_deref())
+                    .context("Failed to decrypt card cardholder name")?,
+                brand: try_decrypt(keys, card.brand.as_deref())
+                    .context("Failed to decrypt card brand")?,
+                number: try_decrypt(keys, card.number.as_deref())
+                    .context("Failed to decrypt card number")?,
+                exp_month: try_decrypt(keys, card.exp_month.as_deref())
+                    .context("Failed to decrypt card expiration month")?,
+                exp_year: try_decrypt(keys, card.exp_year.as_deref())
+                    .context("Failed to decrypt card expiration year")?,
+                code: try_decrypt(keys, card.code.as_deref())
+                    .context("Failed to decrypt card code")?,
+            })
+        })
+        .transpose()?;
+
+    let identity = cipher
+        .identity
         .as_ref()
-        .and_then(|s| s.private_key.as_deref())
-        .and_then(|k| keys.decrypt_to_string(k).ok());
-    let ssh_fingerprint = cipher
-        .ssh_key
-        .as_ref()
-        .and_then(|s| s.fingerprint.as_deref())
-        .and_then(|k| keys.decrypt_to_string(k).ok());
+        .map(|identity| -> Result<IdentityOutput> {
+            Ok(IdentityOutput {
+                title: try_decrypt(keys, identity.title.as_deref())
+                    .context("Failed to decrypt identity title")?,
+                first_name: try_decrypt(keys, identity.first_name.as_deref())
+                    .context("Failed to decrypt identity first name")?,
+                middle_name: try_decrypt(keys, identity.middle_name.as_deref())
+                    .context("Failed to decrypt identity middle name")?,
+                last_name: try_decrypt(keys, identity.last_name.as_deref())
+                    .context("Failed to decrypt identity last name")?,
+                email: try_decrypt(keys, identity.email.as_deref())
+                    .context("Failed to decrypt identity email")?,
+                phone: try_decrypt(keys, identity.phone.as_deref())
+                    .context("Failed to decrypt identity phone")?,
+                company: try_decrypt(keys, identity.company.as_deref())
+                    .context("Failed to decrypt identity company")?,
+            })
+        })
+        .transpose()?;
+
+    let ssh_public_key = try_decrypt(
+        keys,
+        cipher
+            .ssh_key
+            .as_ref()
+            .and_then(|key| key.public_key.as_deref()),
+    )
+    .context("Failed to decrypt SSH public key")?;
+    let ssh_private_key = try_decrypt(
+        keys,
+        cipher
+            .ssh_key
+            .as_ref()
+            .and_then(|key| key.private_key.as_deref()),
+    )
+    .context("Failed to decrypt SSH private key")?;
+    let ssh_fingerprint = try_decrypt(
+        keys,
+        cipher
+            .ssh_key
+            .as_ref()
+            .and_then(|key| key.fingerprint.as_deref()),
+    )
+    .context("Failed to decrypt SSH fingerprint")?;
 
     Ok(CipherOutput {
         id: cipher.id.clone(),
@@ -494,6 +707,11 @@ fn decrypt_cipher(cipher: &Cipher, keys: &CryptoKeys) -> Result<CipherOutput> {
             .cipher_type()
             .map_or_else(|| "unknown".into(), |t| t.to_string()),
         name: decrypted_name,
+        folder_id: decrypted_folder_id,
+        favorite: cipher.favorite,
+        totp: decrypted_totp,
+        card,
+        identity,
         username: decrypted_username,
         password: decrypted_password,
         uri: decrypted_uri,
@@ -510,27 +728,144 @@ fn collect_matching_cipher_outputs(
     runtime_keys: &RuntimeKeys,
     mut predicate: impl FnMut(&CipherOutput) -> bool,
     matches_filters: impl Fn(&Cipher) -> bool,
-) -> Vec<CipherOutput> {
+) -> Result<Vec<CipherOutput>> {
+    collect_matching_cipher_outputs_with(
+        ciphers,
+        runtime_keys,
+        |_, _, output| Ok(predicate(output)),
+        matches_filters,
+    )
+}
+
+fn collect_matching_cipher_outputs_with(
+    ciphers: &[Cipher],
+    runtime_keys: &RuntimeKeys,
+    mut predicate: impl FnMut(&Cipher, &CryptoKeys, &CipherOutput) -> Result<bool>,
+    matches_filters: impl Fn(&Cipher) -> bool,
+) -> Result<Vec<CipherOutput>> {
     let mut matches = Vec::new();
 
     for cipher in ciphers {
-        if !matches_filters(cipher) {
+        if cipher.is_deleted() || !matches_filters(cipher) {
             continue;
         }
 
-        let keys = match get_cipher_keys(runtime_keys, cipher) {
-            Ok(k) => k,
-            Err(_) => continue,
-        };
-
-        if let Ok(output) = decrypt_cipher(cipher, &keys)
-            && predicate(&output)
-        {
+        let keys = get_cipher_keys(runtime_keys, cipher)
+            .with_context(|| format!("Failed to obtain keys for cipher {}", cipher.id))?;
+        let output = decrypt_cipher(cipher, &keys)
+            .with_context(|| format!("Failed to decrypt cipher {}", cipher.id))?;
+        if predicate(cipher, &keys, &output)? {
             matches.push(output);
         }
     }
 
-    matches
+    Ok(matches)
+}
+
+#[derive(Debug)]
+enum UriQuery {
+    Url(url::Url, Option<u16>),
+    Host(String),
+}
+
+fn parse_uri_query(query: &str) -> Result<UriQuery> {
+    let query = query.trim();
+    if query.is_empty() {
+        anyhow::bail!("URI query must not be empty or whitespace-only");
+    }
+
+    if let Ok(url) = url::Url::parse(query)
+        && (url.scheme().eq_ignore_ascii_case("http") || url.scheme().eq_ignore_ascii_case("https"))
+    {
+        let explicit_port = explicit_url_port(query, &url);
+        return Ok(UriQuery::Url(url, explicit_port));
+    }
+
+    Ok(UriQuery::Host(query.to_string()))
+}
+
+fn path_prefix_matches(prefix: &str, path: &str) -> bool {
+    if prefix == "/" {
+        return path.starts_with('/');
+    }
+    if path == prefix {
+        return true;
+    }
+    let Some(remainder) = path.strip_prefix(prefix) else {
+        return false;
+    };
+    prefix.ends_with('/') || remainder.starts_with('/')
+}
+
+fn explicit_url_port(raw: &str, url: &url::Url) -> Option<u16> {
+    let authority = raw.split_once("://").map(|(_, rest)| rest).unwrap_or(raw);
+    let authority = authority.split(['/', '?', '#']).next().unwrap_or(authority);
+    let host_port = authority.rsplit('@').next().unwrap_or(authority);
+    let has_explicit_port = if host_port.starts_with('[') {
+        host_port
+            .find(']')
+            .is_some_and(|end| host_port[end + 1..].starts_with(':'))
+    } else {
+        host_port.matches(':').count() == 1
+    };
+    if has_explicit_port {
+        url.port_or_known_default()
+    } else {
+        None
+    }
+}
+
+fn uri_matches_query(candidate: &str, query: &UriQuery) -> bool {
+    match query {
+        UriQuery::Url(query_url, explicit_port) => {
+            let Ok(candidate_url) = url::Url::parse(candidate) else {
+                return candidate.eq_ignore_ascii_case(query_url.as_str());
+            };
+            if !query_url
+                .scheme()
+                .eq_ignore_ascii_case(candidate_url.scheme())
+            {
+                return false;
+            }
+            match (query_url.host_str(), candidate_url.host_str()) {
+                (Some(expected), Some(actual)) if expected.eq_ignore_ascii_case(actual) => {}
+                _ => return false,
+            }
+            if let Some(port) = *explicit_port
+                && candidate_url.port_or_known_default() != Some(port)
+            {
+                return false;
+            }
+            path_prefix_matches(query_url.path(), candidate_url.path())
+        }
+        UriQuery::Host(query_host) => {
+            let query_lower = query_host.to_ascii_lowercase();
+            if let Ok(candidate_url) = url::Url::parse(candidate)
+                && let Some(host) = candidate_url.host_str()
+            {
+                let host = host.to_ascii_lowercase();
+                return host == query_lower.as_str()
+                    || host
+                        .strip_suffix(query_lower.as_str())
+                        .is_some_and(|prefix| prefix.ends_with('.'));
+            }
+            candidate.eq_ignore_ascii_case(query_host)
+        }
+    }
+}
+
+fn cipher_matches_uri(cipher: &Cipher, keys: &CryptoKeys, query: &UriQuery) -> Result<bool> {
+    let encrypted_uris = cipher.get_all_uris();
+    let mut decrypted_uris = Vec::with_capacity(encrypted_uris.len());
+    for uri in encrypted_uris {
+        decrypted_uris.push(
+            keys.decrypt_to_string(uri)
+                .with_context(|| format!("Failed to decrypt URI for cipher {}", cipher.id))?,
+        );
+    }
+    Ok(decrypted_uris
+        .iter()
+        .any(|uri| uri_matches_query(uri, query)))
 }
 
 fn require_single_cipher_output(
@@ -594,6 +929,16 @@ fn push_env_var(
     name: String,
     value: String,
 ) -> Result<()> {
+    if DANGEROUS_ENV_VARS
+        .iter()
+        .any(|blocked| name.eq_ignore_ascii_case(blocked))
+    {
+        anyhow::bail!(
+            "Refusing to inject dangerous environment variable '{}'",
+            name
+        );
+    }
+
     if seen.insert(name.clone(), ()).is_some() {
         anyhow::bail!(
             "Environment variable collision on '{}'. Rename vault items or fields to keep injected environment names unique.",
@@ -605,15 +950,11 @@ fn push_env_var(
     Ok(())
 }
 
-fn escape_value(value: &str) -> String {
-    let mut result = String::with_capacity(value.len());
-    for c in value.chars() {
-        if matches!(c, '\\' | '"' | '$' | '`') {
-            result.push('\\');
-        }
-        result.push(c);
+fn shell_quote_env_value(value: &str) -> Result<String> {
+    if value.as_bytes().contains(&0) {
+        anyhow::bail!("Environment variable value contains a NUL byte");
     }
-    result
+    Ok(format!("'{}'", value.replace('\'', "'\\''")))
 }
 
 fn collect_env_vars(outputs: &[CipherOutput]) -> Result<Vec<(String, String)>> {
@@ -692,10 +1033,14 @@ fn format_cipher_output(output: &CipherOutput, format: &str) -> Result<String> {
     match format {
         "json" => Ok(serde_json::to_string_pretty(output)?),
         "env" => {
-            let lines: String = collect_env_vars(std::slice::from_ref(output))?
-                .into_iter()
-                .map(|(name, value)| format!("export {}=\"{}\"\n", name, escape_value(&value)))
-                .collect();
+            let mut lines = String::new();
+            for (name, value) in collect_env_vars(std::slice::from_ref(output))? {
+                lines.push_str(&format!(
+                    "export {}={}\n",
+                    name,
+                    shell_quote_env_value(&value)?
+                ));
+            }
             Ok(lines)
         }
         "value" | "password" => get_field_string(&output.password, "password"),
@@ -748,12 +1093,13 @@ pub async fn list(
         .ciphers
         .iter()
         .filter(|c| {
-            cipher_matches_filters(
-                c,
-                org_id_filter.as_deref(),
-                collection_id_filter.as_deref(),
-                None,
-            )
+            !c.is_deleted()
+                && cipher_matches_filters(
+                    c,
+                    org_id_filter.as_deref(),
+                    collection_id_filter.as_deref(),
+                    None,
+                )
         })
         .collect();
 
@@ -772,19 +1118,16 @@ pub async fn list(
     let mut outputs: Vec<CipherOutput> = Vec::new();
 
     for cipher in ciphers {
-        let keys = match get_cipher_keys(&ctx.keys, cipher) {
-            Ok(k) => k,
-            Err(_) => continue,
-        };
-
-        if let Ok(output) = decrypt_cipher(cipher, &keys) {
-            if let Some(term) = &search_lower
-                && !output_matches_search(&output, term)
-            {
-                continue;
-            }
-            outputs.push(output);
+        let keys = get_cipher_keys(&ctx.keys, cipher)
+            .with_context(|| format!("Failed to obtain keys for cipher {}", cipher.id))?;
+        let output = decrypt_cipher(cipher, &keys)
+            .with_context(|| format!("Failed to decrypt cipher {}", cipher.id))?;
+        if let Some(term) = &search_lower
+            && !output_matches_search(&output, term)
+        {
+            continue;
         }
+        outputs.push(output);
     }
 
     println!("{}", serde_json::to_string_pretty(&outputs)?);
@@ -831,19 +1174,22 @@ pub async fn get(
         .sync_response
         .ciphers
         .iter()
-        .find(|c| c.id == item && matches(c))
+        .find(|c| !c.is_deleted() && c.id == item && matches(c))
     {
-        let keys = get_cipher_keys(&ctx.keys, cipher)?;
-        decrypt_cipher(cipher, &keys)?
+        let keys = get_cipher_keys(&ctx.keys, cipher)
+            .with_context(|| format!("Failed to obtain keys for cipher {}", cipher.id))?;
+        decrypt_cipher(cipher, &keys)
+            .with_context(|| format!("Failed to decrypt cipher {}", cipher.id))?
     } else {
         let item_lower = item.to_lowercase();
+        let matching_outputs = collect_matching_cipher_outputs(
+            &ctx.sync_response.ciphers,
+            &ctx.keys,
+            |output| output.name.to_lowercase() == item_lower,
+            matches,
+        )?;
         require_single_cipher_output(
-            collect_matching_cipher_outputs(
-                &ctx.sync_response.ciphers,
-                &ctx.keys,
-                |o| o.name.to_lowercase() == item_lower,
-                matches,
-            ),
+            matching_outputs,
             || format!("Item '{}' not found", item),
             |count| {
                 format!(
@@ -865,6 +1211,7 @@ pub async fn get_by_uri(
     org_filter: Option<String>,
     collection_filter: Option<String>,
 ) -> Result<()> {
+    let query = parse_uri_query(uri)?;
     let ctx = load_sync_context(profile, password).await?;
 
     let org_id_filter = org_filter
@@ -884,27 +1231,22 @@ pub async fn get_by_uri(
         })
         .transpose()?;
 
-    let uri_lower = uri.to_lowercase();
+    let matching_outputs = collect_matching_cipher_outputs_with(
+        &ctx.sync_response.ciphers,
+        &ctx.keys,
+        |cipher, keys, _| cipher_matches_uri(cipher, keys, &query),
+        |cipher| {
+            cipher_matches_filters(
+                cipher,
+                org_id_filter.as_deref(),
+                collection_id_filter.as_deref(),
+                None,
+            )
+        },
+    )?;
     let output = require_single_cipher_output(
-        collect_matching_cipher_outputs(
-            &ctx.sync_response.ciphers,
-            &ctx.keys,
-            |o| {
-                o.uri
-                    .as_ref()
-                    .map(|u| u.to_lowercase().contains(&uri_lower))
-                    .unwrap_or(false)
-            },
-            |c| {
-                cipher_matches_filters(
-                    c,
-                    org_id_filter.as_deref(),
-                    collection_id_filter.as_deref(),
-                    None,
-                )
-            },
-        ),
-        || format!("No item found with URI containing '{}'", uri),
+        matching_outputs,
+        || format!("No item found matching URI '{}'", uri),
         |count| {
             format!(
                 "URI selector '{}' matched {} ciphers. Narrow the selector or apply stricter filters.",
@@ -931,6 +1273,16 @@ pub async fn run_with_secrets(
     password: Option<&str>,
     request: RunRequest<'_>,
 ) -> Result<()> {
+    let uri_query = if request.search_by_uri {
+        let uri = request
+            .requested_items
+            .first()
+            .context("URI is required for URI search")?;
+        Some(parse_uri_query(uri)?)
+    } else {
+        None
+    };
+
     if !request.search_by_uri
         && request.requested_items.is_empty()
         && request.org_filter.is_none()
@@ -950,24 +1302,26 @@ pub async fn run_with_secrets(
         .transpose()?;
 
     let folder_id_filter: Option<String> = if let Some(folder) = request.folder_filter {
-        if let Some(f) = ctx.sync_response.folders.iter().find(|f| f.id == folder) {
-            Some(f.id.clone())
-        } else {
-            let matched = ctx.sync_response.folders.iter().find(|f| {
-                ctx.keys
-                    .user
-                    .decrypt_to_string(&f.name)
-                    .ok()
-                    .map(|n| n.eq_ignore_ascii_case(folder))
-                    .unwrap_or(false)
-            });
+        let mut matches = Vec::new();
+        for entry in &ctx.sync_response.folders {
+            let name = ctx
+                .keys
+                .user
+                .decrypt_to_string(&entry.name)
+                .with_context(|| format!("Failed to decrypt folder {} name", entry.id))?;
+            if entry.id == folder || name.eq_ignore_ascii_case(folder) {
+                matches.push(entry);
+            }
+        }
 
-            Some(
-                matched
-                    .with_context(|| format!("Folder '{}' not found", folder))?
-                    .id
-                    .clone(),
-            )
+        match matches.len() {
+            0 => anyhow::bail!("Folder '{}' not found", folder),
+            1 => Some(matches[0].id.clone()),
+            count => anyhow::bail!(
+                "Folder '{}' matched {} folders; narrow the selector",
+                folder,
+                count
+            ),
         }
     } else {
         None
@@ -999,21 +1353,24 @@ pub async fn run_with_secrets(
             .sync_response
             .ciphers
             .iter()
-            .find(|c| c.id == name_or_id && matches_filters(c));
+            .find(|c| !c.is_deleted() && c.id == name_or_id && matches_filters(c));
 
         if let Some(cipher) = cipher_by_id {
-            let keys = get_cipher_keys(&ctx.keys, cipher)?;
-            return decrypt_cipher(cipher, &keys);
+            let keys = get_cipher_keys(&ctx.keys, cipher)
+                .with_context(|| format!("Failed to obtain keys for cipher {}", cipher.id))?;
+            return decrypt_cipher(cipher, &keys)
+                .with_context(|| format!("Failed to decrypt cipher {}", cipher.id));
         }
 
         let item_lower = name_or_id.to_lowercase();
+        let matching_outputs = collect_matching_cipher_outputs(
+            &ctx.sync_response.ciphers,
+            &ctx.keys,
+            |output| output.name.to_lowercase() == item_lower,
+            matches_filters,
+        )?;
         require_single_cipher_output(
-            collect_matching_cipher_outputs(
-                &ctx.sync_response.ciphers,
-                &ctx.keys,
-                |o| o.name.to_lowercase() == item_lower,
-                matches_filters,
-            ),
+            matching_outputs,
             || format!("Item '{}' not found", name_or_id),
             |count| {
                 format!(
@@ -1029,21 +1386,19 @@ pub async fn run_with_secrets(
             .requested_items
             .first()
             .context("URI is required for URI search")?;
-        let uri_lower = uri.to_lowercase();
+        let query = uri_query
+            .as_ref()
+            .context("URI query is required for URI search")?;
+        let matching_outputs = collect_matching_cipher_outputs_with(
+            &ctx.sync_response.ciphers,
+            &ctx.keys,
+            |cipher, keys, _| cipher_matches_uri(cipher, keys, query),
+            matches_filters,
+        )?;
 
         vec![require_single_cipher_output(
-            collect_matching_cipher_outputs(
-                &ctx.sync_response.ciphers,
-                &ctx.keys,
-                |o| {
-                    o.uri
-                        .as_ref()
-                        .map(|u| u.to_lowercase().contains(&uri_lower))
-                        .unwrap_or(false)
-                },
-                matches_filters,
-            ),
-            || format!("No item found with URI containing '{}'", uri),
+            matching_outputs,
+            || format!("No item found matching URI '{}'", uri),
             |count| {
                 format!(
                     "URI selector '{}' matched {} ciphers. Narrow the selector or apply stricter filters.",
@@ -1058,16 +1413,19 @@ pub async fn run_with_secrets(
             .map(|name| find_by_name_or_id(name))
             .collect::<Result<Vec<_>>>()?
     } else {
-        let outputs: Vec<CipherOutput> = ctx
+        let mut outputs = Vec::new();
+        for cipher in ctx
             .sync_response
             .ciphers
             .iter()
-            .filter(|cipher| matches_filters(cipher))
-            .filter_map(|cipher| {
-                let keys = get_cipher_keys(&ctx.keys, cipher).ok()?;
-                decrypt_cipher(cipher, &keys).ok()
-            })
-            .collect();
+            .filter(|cipher| !cipher.is_deleted() && matches_filters(cipher))
+        {
+            let keys = get_cipher_keys(&ctx.keys, cipher)
+                .with_context(|| format!("Failed to obtain keys for cipher {}", cipher.id))?;
+            let output = decrypt_cipher(cipher, &keys)
+                .with_context(|| format!("Failed to decrypt cipher {}", cipher.id))?;
+            outputs.push(output);
+        }
 
         if outputs.is_empty() {
             anyhow::bail!("No item found matching the specified filters");
@@ -1138,14 +1496,18 @@ async fn load_write_context(profile: &str, password: &str) -> Result<WriteRuntim
 }
 
 fn validate_item_type(input: &WriteInputV1) -> Result<CipherType> {
-    let kind = CipherType::from_str(&input.item_type).map_err(|_| {
-        make_write_error(
-            "VALIDATION_ERROR",
-            "Invalid type. Use login or note",
-            false,
-            "fix_input",
-        )
-    })?;
+    let kind = match input.item_type.as_str() {
+        "login" => CipherType::Login,
+        "note" => CipherType::SecureNote,
+        _ => {
+            return Err(make_write_error(
+                "VALIDATION_ERROR",
+                "Invalid type. Use exactly login or note",
+                false,
+                "fix_input",
+            ));
+        }
+    };
     match kind {
         CipherType::Login => {
             if input.login.is_none() {
@@ -1273,6 +1635,8 @@ fn build_write_payload(
     input: &WriteInputV1,
     keys: &CryptoKeys,
     last_known_revision_date: Option<&str>,
+    existing_key: Option<&str>,
+    existing_password_history: Option<&[Value]>,
 ) -> Result<WriteCipherPayload> {
     let cipher_type = validate_item_type(input)?;
     let encrypted_name = keys.encrypt_string(&input.name)?;
@@ -1336,7 +1700,7 @@ fn build_write_payload(
     Ok(json!({
         "folderId": input.folder_id,
         "organizationId": input.organization_id,
-        "key": Value::Null,
+        "key": existing_key,
         "type": cipher_type as u8,
         "name": encrypted_name,
         "notes": encrypted_notes,
@@ -1348,7 +1712,7 @@ fn build_write_payload(
         "sshKey": Value::Null,
         "favorite": input.favorite,
         "reprompt": input.reprompt,
-        "passwordHistory": Value::Null,
+        "passwordHistory": existing_password_history,
         "lastKnownRevisionDate": last_known_revision_date
     }))
 }
@@ -1420,9 +1784,39 @@ async fn create_cipher_with_context(
     input: &WriteInputV1,
     dry_run: bool,
 ) -> Result<Cipher> {
-    let _ = validate_item_type(input)?;
+    validate_item_type(input)?;
+    let collection_ids = if input.organization_id.is_some() {
+        let collection_ids = input.collection_ids.clone().ok_or_else(|| {
+            make_write_error(
+                "VALIDATION_ERROR",
+                "collection_ids is required for org create",
+                false,
+                "fix_input",
+            )
+        })?;
+        if collection_ids.is_empty() {
+            return Err(make_write_error(
+                "VALIDATION_ERROR",
+                "collection_ids must not be empty for org create",
+                false,
+                "fix_input",
+            ));
+        }
+        Some(collection_ids)
+    } else {
+        if input.collection_ids.is_some() {
+            return Err(make_write_error(
+                "VALIDATION_ERROR",
+                "collection_ids is only valid for org scope",
+                false,
+                "fix_input",
+            ));
+        }
+        None
+    };
+
     let keys = get_write_keys(&ctx.keys, input.organization_id.as_deref())?;
-    let payload = build_write_payload(input, &keys, None)?;
+    let payload = build_write_payload(input, &keys, None, None, None)?;
 
     if dry_run {
         return Ok(Cipher {
@@ -1436,6 +1830,8 @@ async fn create_cipher_with_context(
             name: Some(payload["name"].as_str().unwrap_or_default().to_string()),
             notes: payload["notes"].as_str().map(|s| s.to_string()),
             folder_id: input.folder_id.clone(),
+            deleted_date: None,
+            password_history: None,
             login: None,
             card: None,
             identity: None,
@@ -1447,39 +1843,118 @@ async fn create_cipher_with_context(
         });
     }
 
-    if input.organization_id.is_some() {
-        let collection_ids = input.collection_ids.clone().ok_or_else(|| {
-            make_write_error(
-                "VALIDATION_ERROR",
-                "collection_ids is required for org create",
-                false,
-                "fix_input",
-            )
-        })?;
-
-        if collection_ids.is_empty() {
-            return Err(make_write_error(
-                "VALIDATION_ERROR",
-                "collection_ids must not be empty for org create",
-                false,
-                "fix_input",
-            ));
-        }
-
+    if let Some(collection_ids) = collection_ids {
         ctx.api
             .create_org_cipher(&ctx.access_token, &payload, &collection_ids)
             .await
     } else {
-        if input.collection_ids.as_ref().is_some_and(|c| !c.is_empty()) {
-            return Err(make_write_error(
-                "VALIDATION_ERROR",
-                "collection_ids is only valid for org scope",
-                false,
-                "fix_input",
-            ));
-        }
         ctx.api.create_cipher(&ctx.access_token, &payload).await
     }
+}
+
+fn is_valid_revision_timestamp(value: &str) -> bool {
+    fn valid_timezone(suffix: &str) -> bool {
+        if suffix.is_empty() || suffix.eq_ignore_ascii_case("z") {
+            return true;
+        }
+        let bytes = suffix.as_bytes();
+        if bytes.len() != 6
+            || !matches!(bytes[0], b'+' | b'-')
+            || bytes[3] != b':'
+            || ![1, 2, 4, 5]
+                .iter()
+                .all(|index| bytes[*index].is_ascii_digit())
+        {
+            return false;
+        }
+        let hours = suffix[1..3].parse::<u32>().unwrap_or(u32::MAX);
+        let minutes = suffix[4..6].parse::<u32>().unwrap_or(u32::MAX);
+        hours <= 23 && minutes <= 59
+    }
+
+    let bytes = value.as_bytes();
+    if bytes.len() < 19
+        || bytes[4] != b'-'
+        || bytes[7] != b'-'
+        || bytes[10] != b'T'
+        || bytes[13] != b':'
+        || bytes[16] != b':'
+        || ![0, 1, 2, 3, 5, 6, 8, 9, 11, 12, 14, 15, 17, 18]
+            .iter()
+            .all(|index| bytes[*index].is_ascii_digit())
+    {
+        return false;
+    }
+
+    let year = value[0..4].parse::<u32>().unwrap_or(0);
+    let month = value[5..7].parse::<u32>().unwrap_or(0);
+    let day = value[8..10].parse::<u32>().unwrap_or(0);
+    let hour = value[11..13].parse::<u32>().unwrap_or(u32::MAX);
+    let minute = value[14..16].parse::<u32>().unwrap_or(u32::MAX);
+    let second = value[17..19].parse::<u32>().unwrap_or(u32::MAX);
+    if !(1..=12).contains(&month) || hour > 23 || minute > 59 || second > 60 {
+        return false;
+    }
+    let leap_year = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    let days_in_month = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if leap_year => 29,
+        2 => 28,
+        _ => return false,
+    };
+    if day == 0 || day > days_in_month {
+        return false;
+    }
+
+    let suffix = &value[19..];
+    if suffix.is_empty() {
+        return true;
+    }
+    if let Some(fraction) = suffix.strip_prefix('.') {
+        let digits = fraction
+            .bytes()
+            .take_while(|byte| byte.is_ascii_digit())
+            .count();
+        return digits > 0 && valid_timezone(&fraction[digits..]);
+    }
+    valid_timezone(suffix)
+}
+
+fn validate_revision_guard(if_revision: &str, existing_revision: Option<&str>) -> Result<()> {
+    if if_revision.trim().is_empty() {
+        return Err(make_write_error(
+            "VALIDATION_ERROR",
+            "if_revision must not be empty",
+            false,
+            "fix_input",
+        ));
+    }
+    if !is_valid_revision_timestamp(if_revision) {
+        return Err(make_write_error(
+            "VALIDATION_ERROR",
+            "if_revision must be an ISO8601/RFC3339 timestamp",
+            false,
+            "fix_input",
+        ));
+    }
+    let existing_revision = existing_revision.ok_or_else(|| {
+        make_write_error(
+            "CONFLICT_STALE_REVISION",
+            "Target cipher is missing revision date; resync and retry",
+            true,
+            "resync_and_retry",
+        )
+    })?;
+    if existing_revision != if_revision {
+        return Err(make_write_error(
+            "CONFLICT_STALE_REVISION",
+            "The client copy of this cipher is out of date. Resync the client and try again.",
+            true,
+            "resync_and_retry",
+        ));
+    }
+    Ok(())
 }
 
 async fn update_cipher_with_context(
@@ -1489,13 +1964,15 @@ async fn update_cipher_with_context(
     input: &WriteInputV1,
     dry_run: bool,
 ) -> Result<Cipher> {
-    let _ = validate_item_type(input)?;
+    validate_item_type(input)?;
     let existing = ctx
         .sync_response
         .ciphers
         .iter()
-        .find(|c| c.id == cipher_id)
+        .find(|cipher| cipher.id == cipher_id && !cipher.is_deleted())
         .ok_or_else(|| make_write_error("NOT_FOUND", "Cipher not found", false, "verify_target"))?;
+
+    validate_revision_guard(if_revision, existing.revision_date.as_deref())?;
 
     if let Some(org) = &input.organization_id
         && existing.organization_id.as_deref() != Some(org)
@@ -1508,14 +1985,22 @@ async fn update_cipher_with_context(
         ));
     }
 
-    let keys = get_write_keys(
-        &ctx.keys,
-        input
-            .organization_id
-            .as_deref()
-            .or(existing.organization_id.as_deref()),
+    let mut effective_input = input.clone();
+    if effective_input.organization_id.is_none() {
+        effective_input.organization_id = existing.organization_id.clone();
+    }
+    let keys = if existing.key.is_some() {
+        get_cipher_keys(&ctx.keys, existing)?
+    } else {
+        get_write_keys(&ctx.keys, effective_input.organization_id.as_deref())?
+    };
+    let payload = build_write_payload(
+        &effective_input,
+        &keys,
+        Some(if_revision),
+        existing.key.as_deref(),
+        existing.password_history.as_deref(),
     )?;
-    let payload = build_write_payload(input, &keys, Some(if_revision))?;
 
     if dry_run {
         return Ok(existing.clone());
@@ -1528,12 +2013,16 @@ async fn update_cipher_with_context(
 
     if updated.organization_id.is_some()
         && let Some(collection_ids) = &input.collection_ids
-        && !collection_ids.is_empty()
     {
-        let _ = ctx
-            .api
+        ctx.api
             .update_collections_v2(&ctx.access_token, cipher_id, collection_ids)
-            .await?;
+            .await
+            .with_context(|| {
+                format!(
+                    "Cipher content update already succeeded for cipher {}; collections_v2 update failed; content changes were not rolled back",
+                    cipher_id
+                )
+            })?;
     }
 
     Ok(updated)
@@ -1608,6 +2097,9 @@ pub async fn write_upsert(
 
         let mut matches: Vec<&Cipher> = Vec::new();
         for cipher in &ctx.sync_response.ciphers {
+            if cipher.is_deleted() {
+                continue;
+            }
             if input.organization_id.is_some() {
                 if cipher.organization_id != input.organization_id {
                     continue;
@@ -1616,14 +2108,10 @@ pub async fn write_upsert(
                 continue;
             }
 
-            let keys = match get_cipher_keys(&ctx.keys, cipher) {
-                Ok(keys) => keys,
-                Err(_) => continue,
-            };
-            let output = match decrypt_cipher(cipher, &keys) {
-                Ok(output) => output,
-                Err(_) => continue,
-            };
+            let keys = get_cipher_keys(&ctx.keys, cipher)
+                .with_context(|| format!("Failed to obtain keys for cipher {}", cipher.id))?;
+            let output = decrypt_cipher(cipher, &keys)
+                .with_context(|| format!("Failed to decrypt cipher {}", cipher.id))?;
 
             if output.name == input.name && output.uri == target_uri {
                 matches.push(cipher);
@@ -1637,6 +2125,28 @@ pub async fn write_upsert(
                 false,
                 "refine_match",
             ));
+        }
+
+        if input.organization_id.is_some()
+            && input
+                .collection_ids
+                .as_ref()
+                .is_some_and(|collection_ids| !collection_ids.is_empty())
+            && let Some(existing) = matches.first()
+        {
+            let requested_collections = input.collection_ids.as_deref().unwrap_or(&[]);
+            if !existing
+                .collection_ids
+                .iter()
+                .any(|id| requested_collections.contains(id))
+            {
+                return Err(make_write_error(
+                    "VALIDATION_ERROR",
+                    "Matched cipher does not belong to any requested collection; refine the match",
+                    false,
+                    "refine_match",
+                ));
+            }
         }
 
         if let Some(existing) = matches.first() {
@@ -1728,53 +2238,78 @@ fn decrypt_cipher_to_write_input(cipher: &Cipher, keys: &CryptoKeys) -> Result<W
 
     match item_type {
         CipherType::Login => {
-            let login = cipher.login.as_ref().ok_or_else(|| {
-                make_write_error(
+            if cipher.login.is_none() && cipher.data.is_none() {
+                return Err(make_write_error(
                     "VALIDATION_ERROR",
                     "Missing login payload",
                     false,
                     "fix_input",
-                )
-            })?;
-            let uris = login
-                .uris
-                .as_ref()
-                .map(|uris| {
+                ));
+            }
+
+            let decrypt_uri = |uri: &str| {
+                keys.decrypt_to_string(uri)
+                    .context("Failed to decrypt existing login URI")
+            };
+            let direct_uris = cipher.login.as_ref().and_then(|login| login.uris.as_ref());
+            let uris = if let Some(uris) = direct_uris {
+                Some(
                     uris.iter()
-                        .map(|u| {
-                            let uri = u
+                        .map(|entry| {
+                            let uri = entry
                                 .uri
-                                .as_ref()
+                                .as_deref()
                                 .context("Existing login URI is missing a value")?;
-                            let decrypted = keys
-                                .decrypt_to_string(uri)
-                                .context("Failed to decrypt existing login URI")?;
                             Ok(crate::models::WriteUriV1 {
-                                uri: decrypted,
-                                r#match: u.r#match,
+                                uri: decrypt_uri(uri)?,
+                                r#match: entry.r#match,
                             })
                         })
-                        .collect::<Result<Vec<_>>>()
-                })
-                .transpose()?
-                .filter(|v| !v.is_empty());
+                        .collect::<Result<Vec<_>>>()?,
+                )
+            } else if let Some(data) = cipher.data.as_ref() {
+                if let Some(uri) = data.uri.as_deref() {
+                    Some(vec![crate::models::WriteUriV1 {
+                        uri: decrypt_uri(uri)?,
+                        r#match: None,
+                    }])
+                } else if let Some(uris) = data.uris.as_ref() {
+                    Some(
+                        uris.iter()
+                            .map(|entry| {
+                                let uri = entry
+                                    .uri
+                                    .as_deref()
+                                    .context("Existing login URI is missing a value")?;
+                                Ok(crate::models::WriteUriV1 {
+                                    uri: decrypt_uri(uri)?,
+                                    r#match: entry.r#match,
+                                })
+                            })
+                            .collect::<Result<Vec<_>>>()?,
+                    )
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+            .filter(|uris| !uris.is_empty());
+
             input.login = Some(crate::models::WriteLoginV1 {
-                username: login
-                    .username
-                    .as_ref()
-                    .map(|u| keys.decrypt_to_string(u))
+                username: cipher
+                    .get_username()
+                    .map(|username| keys.decrypt_to_string(username))
                     .transpose()
                     .context("Failed to decrypt existing login username")?,
-                password: login
-                    .password
-                    .as_ref()
-                    .map(|p| keys.decrypt_to_string(p))
+                password: cipher
+                    .get_password()
+                    .map(|password| keys.decrypt_to_string(password))
                     .transpose()
                     .context("Failed to decrypt existing login password")?,
-                totp: login
-                    .totp
-                    .as_ref()
-                    .map(|t| keys.decrypt_to_string(t))
+                totp: cipher
+                    .get_totp()
+                    .map(|totp| keys.decrypt_to_string(totp))
                     .transpose()
                     .context("Failed to decrypt existing login TOTP")?,
                 uris,
@@ -1833,7 +2368,7 @@ pub async fn write_rotate_password(
             .sync_response
             .ciphers
             .iter()
-            .find(|c| c.id == cipher_id)
+            .find(|c| c.id == cipher_id && !c.is_deleted())
             .ok_or_else(|| {
                 make_write_error("NOT_FOUND", "Cipher not found", false, "verify_target")
             })?;
@@ -1901,7 +2436,7 @@ pub async fn write_patch_fields(
             .sync_response
             .ciphers
             .iter()
-            .find(|c| c.id == cipher_id)
+            .find(|c| c.id == cipher_id && !c.is_deleted())
             .ok_or_else(|| {
                 make_write_error("NOT_FOUND", "Cipher not found", false, "verify_target")
             })?;
@@ -1920,16 +2455,26 @@ pub async fn write_patch_fields(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn write_move(
     profile: &str,
     password_stdin: bool,
     cipher_id: &str,
     if_revision: &str,
     folder_id: Option<&str>,
+    clear_folder: bool,
     favorite: Option<bool>,
     dry_run: bool,
 ) -> Result<()> {
     match async {
+        if clear_folder && folder_id.is_some() {
+            return Err(make_write_error(
+                "VALIDATION_ERROR",
+                "--clear-folder cannot be used with --folder-id",
+                false,
+                "fix_input",
+            ));
+        }
         if !password_stdin {
             return Err(make_write_error(
                 "VALIDATION_ERROR",
@@ -1946,10 +2491,18 @@ pub async fn write_move(
             .sync_response
             .ciphers
             .iter()
-            .find(|c| c.id == cipher_id)
+            .find(|c| c.id == cipher_id && !c.is_deleted())
             .ok_or_else(|| {
                 make_write_error("NOT_FOUND", "Cipher not found", false, "verify_target")
             })?;
+        if if_revision.trim().is_empty() {
+            return Err(make_write_error(
+                "VALIDATION_ERROR",
+                "if_revision must not be empty",
+                false,
+                "fix_input",
+            ));
+        }
         let current_revision = current.revision_date.as_deref().ok_or_else(|| {
             make_write_error(
                 "CONFLICT_STALE_REVISION",
@@ -1967,6 +2520,14 @@ pub async fn write_move(
             ));
         }
 
+        let effective_folder_id = if clear_folder {
+            None
+        } else if folder_id.is_some() {
+            folder_id
+        } else {
+            current.folder_id.as_deref()
+        };
+
         if dry_run {
             return write_success(
                 "move",
@@ -1980,7 +2541,7 @@ pub async fn write_move(
             .update_cipher_partial(
                 &ctx.access_token,
                 cipher_id,
-                folder_id,
+                effective_folder_id,
                 favorite.unwrap_or_else(|| current.favorite.unwrap_or(false)),
             )
             .await?;
@@ -2036,6 +2597,8 @@ mod write_tests {
             name: Some(encrypt(keys, name)),
             notes: None,
             folder_id: None,
+            deleted_date: None,
+            password_history: None,
             login: Some(crate::models::LoginData {
                 username: username.map(|value| encrypt(keys, value)),
                 password: password.map(|value| encrypt(keys, value)),
@@ -2107,7 +2670,7 @@ mod write_tests {
             note: None,
         };
 
-        let payload = build_write_payload(&input, &keys, None).expect("payload");
+        let payload = build_write_payload(&input, &keys, None, None, None).expect("payload");
         assert!(
             payload["name"]
                 .as_str()
@@ -2144,13 +2707,15 @@ mod write_tests {
             ),
         ];
 
+        let matching_outputs = collect_matching_cipher_outputs(
+            &ciphers,
+            &runtime_keys,
+            |output| output.name == "svc/api",
+            |_| true,
+        )
+        .expect("decryption should succeed");
         let err = require_single_cipher_output(
-            collect_matching_cipher_outputs(
-                &ciphers,
-                &runtime_keys,
-                |output| output.name == "svc/api",
-                |_| true,
-            ),
+            matching_outputs,
             || "missing".to_string(),
             |count| format!("matched {count} ciphers"),
         )
@@ -2166,6 +2731,11 @@ mod write_tests {
                 id: "1".to_string(),
                 cipher_type: "login".to_string(),
                 name: "svc/api".to_string(),
+                folder_id: None,
+                favorite: None,
+                totp: None,
+                card: None,
+                identity: None,
                 username: None,
                 password: Some("pw-a".to_string()),
                 uri: None,
@@ -2179,6 +2749,11 @@ mod write_tests {
                 id: "2".to_string(),
                 cipher_type: "login".to_string(),
                 name: "svc-api".to_string(),
+                folder_id: None,
+                favorite: None,
+                totp: None,
+                card: None,
+                identity: None,
                 username: None,
                 password: Some("pw-b".to_string()),
                 uri: None,
@@ -2200,6 +2775,11 @@ mod write_tests {
             id: "1".to_string(),
             cipher_type: "login".to_string(),
             name: "svc/api".to_string(),
+            folder_id: None,
+            favorite: None,
+            totp: None,
+            card: None,
+            identity: None,
             username: None,
             password: Some("pw-a".to_string()),
             uri: None,
@@ -2267,5 +2847,333 @@ mod write_tests {
             err.to_string()
                 .contains("Failed to decrypt existing login username")
         );
+    }
+
+    #[test]
+    fn shell_quote_env_value_uses_posix_quoting() {
+        assert_eq!(
+            shell_quote_env_value("plain").expect("plain value should quote"),
+            "'plain'"
+        );
+        assert_eq!(
+            shell_quote_env_value("a'b").expect("single quote should escape"),
+            "'a'\\''b'"
+        );
+        assert_eq!(
+            shell_quote_env_value("!$`").expect("shell metacharacters should quote"),
+            "'!$`'"
+        );
+        assert!(shell_quote_env_value("bad\0value").is_err());
+    }
+
+    #[test]
+    fn dangerous_environment_names_are_rejected() {
+        for name in ["BASH_ENV", "LD_PRELOAD", "PATH"] {
+            let mut vars = Vec::new();
+            let mut seen = HashMap::new();
+            let err = push_env_var(&mut vars, &mut seen, name.to_string(), "value".to_string())
+                .expect_err("dangerous environment names must fail closed");
+            assert!(err.to_string().contains(name));
+            assert!(vars.is_empty());
+        }
+    }
+
+    #[test]
+    fn uri_matching_covers_hosts_subdomains_secondary_uris_and_paths() {
+        let keys = test_keys();
+        let query = parse_uri_query("example.com").expect("host query");
+        assert!(uri_matches_query("https://example.com/a", &query));
+        assert!(uri_matches_query("https://sub.example.com", &query));
+        assert!(!uri_matches_query("https://example.com.evil.org", &query));
+        assert!(parse_uri_query(" \t ").is_err());
+
+        let mut cipher = login_cipher(
+            &keys,
+            "cipher-1",
+            "svc/api",
+            Some("bot"),
+            Some("pw"),
+            Some("https://example.com/a"),
+            None,
+        );
+        cipher.login.as_mut().expect("login").uris = Some(vec![
+            crate::models::UriData {
+                uri: Some(encrypt(&keys, "https://example.com/a")),
+                r#match: None,
+            },
+            crate::models::UriData {
+                uri: Some(encrypt(&keys, "https://secondary.example.net/b")),
+                r#match: None,
+            },
+        ]);
+        let secondary = parse_uri_query("secondary.example.net").expect("secondary host");
+        assert!(cipher_matches_uri(&cipher, &keys, &secondary).expect("URI match"));
+
+        let path = parse_uri_query("https://example.com/a").expect("URL query");
+        assert!(uri_matches_query("https://example.com/a/b", &path));
+        assert!(!uri_matches_query("https://example.com/ab", &path));
+        let http = parse_uri_query("http://example.com/a").expect("scheme query");
+        assert!(!uri_matches_query("https://example.com/a", &http));
+
+        let default_port = parse_uri_query("https://example.com:443/a").expect("port query");
+        assert!(uri_matches_query("https://example.com/a/b", &default_port));
+        assert!(!uri_matches_query(
+            "https://example.com:8443/a",
+            &default_port
+        ));
+        assert!(uri_matches_query("https://example.com:8443/a/b", &path));
+    }
+
+    #[test]
+    fn write_item_type_is_strictly_login_or_note() {
+        let make_input = |item_type: &str| WriteInputV1 {
+            item_type: item_type.to_string(),
+            name: "item".to_string(),
+            notes: None,
+            folder_id: None,
+            organization_id: None,
+            collection_ids: None,
+            favorite: None,
+            reprompt: None,
+            fields: None,
+            login: (item_type == "login").then_some(crate::models::WriteLoginV1 {
+                username: None,
+                password: None,
+                totp: None,
+                uris: None,
+            }),
+            note: (item_type == "note").then_some(crate::models::WriteNoteV1 {
+                secure_note_type: None,
+            }),
+        };
+
+        for invalid in ["1", "2", "securenote"] {
+            assert!(validate_item_type(&make_input(invalid)).is_err());
+        }
+        assert!(validate_item_type(&make_input("login")).is_ok());
+        assert!(validate_item_type(&make_input("note")).is_ok());
+    }
+
+    #[test]
+    fn write_payload_preserves_existing_key_and_password_history() {
+        let keys = test_keys();
+        let input = WriteInputV1 {
+            item_type: "note".to_string(),
+            name: "note".to_string(),
+            notes: None,
+            folder_id: None,
+            organization_id: None,
+            collection_ids: None,
+            favorite: None,
+            reprompt: None,
+            fields: None,
+            login: None,
+            note: Some(crate::models::WriteNoteV1 {
+                secure_note_type: None,
+            }),
+        };
+        let history = vec![json!({"password": "encrypted-password"})];
+        let payload = build_write_payload(
+            &input,
+            &keys,
+            None,
+            Some("existing-item-key"),
+            Some(&history),
+        )
+        .expect("payload");
+        assert_eq!(payload["key"], json!("existing-item-key"));
+        assert_eq!(
+            payload["passwordHistory"],
+            serde_json::to_value(&history).expect("history JSON")
+        );
+    }
+
+    #[test]
+    fn revision_guard_validates_format_and_rejects_stale_revisions() {
+        assert!(is_valid_revision_timestamp("2026-04-21T00:00:00.000000Z"));
+        assert!(is_valid_revision_timestamp("2026-04-21T00:00:00+00:00"));
+        for invalid in ["", "not-a-date", "2026-04-21", "2026-04-21T00:00:00junk"] {
+            assert!(!is_valid_revision_timestamp(invalid), "accepted {invalid}");
+        }
+
+        let current = "2026-04-21T00:00:00.000000Z";
+        assert!(validate_revision_guard(current, Some(current)).is_ok());
+        assert!(validate_revision_guard(" ", Some(current)).is_err());
+        let err = validate_revision_guard("2026-04-22T00:00:00.000000Z", Some(current))
+            .expect_err("stale revision must fail");
+        let write_error = err.downcast_ref::<WriteCliError>().expect("write error");
+        assert!(write_error.json.contains("CONFLICT_STALE_REVISION"));
+    }
+
+    #[test]
+    fn nested_data_login_is_supported_by_write_input_decryption() {
+        let keys = test_keys();
+        let mut cipher = login_cipher(
+            &keys,
+            "cipher-1",
+            "svc/api",
+            Some("bot"),
+            Some("pw"),
+            None,
+            None,
+        );
+        let login = cipher.login.take().expect("login");
+        cipher.data = Some(crate::models::CipherData {
+            name: None,
+            notes: None,
+            username: login.username,
+            password: login.password,
+            totp: Some(encrypt(&keys, "otp")),
+            uri: Some(encrypt(&keys, "https://nested.example/a")),
+            uris: Some(vec![crate::models::UriData {
+                uri: Some(encrypt(&keys, "https://secondary.example.net/b")),
+                r#match: Some(1),
+            }]),
+            fields: None,
+        });
+
+        let input = decrypt_cipher_to_write_input(&cipher, &keys).expect("nested login");
+        let login = input.login.expect("login input");
+        assert_eq!(login.username.as_deref(), Some("bot"));
+        assert_eq!(login.password.as_deref(), Some("pw"));
+        assert_eq!(login.totp.as_deref(), Some("otp"));
+        assert_eq!(
+            login.uris.as_ref().expect("URIs")[0].uri,
+            "https://nested.example/a"
+        );
+
+        cipher.data.as_mut().expect("data").uri = None;
+        let input = decrypt_cipher_to_write_input(&cipher, &keys).expect("nested URI array");
+        let uris = input.login.expect("login input").uris.expect("URIs");
+        assert_eq!(uris[0].uri, "https://secondary.example.net/b");
+        assert_eq!(uris[0].r#match, Some(1));
+    }
+
+    #[test]
+    fn decrypt_cipher_populates_extended_fields_and_propagates_errors() {
+        let keys = test_keys();
+        let mut cipher = login_cipher(
+            &keys,
+            "cipher-1",
+            "svc/api",
+            Some("bot"),
+            Some("pw"),
+            Some("https://example.com"),
+            None,
+        );
+        cipher.folder_id = Some(encrypt(&keys, "folder-1"));
+        cipher.favorite = Some(true);
+        cipher.login.as_mut().expect("login").totp = Some(encrypt(&keys, "otp"));
+        cipher.card = Some(crate::models::CardData {
+            cardholder_name: Some(encrypt(&keys, "Card Holder")),
+            brand: Some(encrypt(&keys, "Visa")),
+            number: Some(encrypt(&keys, "4111111111111111")),
+            exp_month: Some(encrypt(&keys, "12")),
+            exp_year: Some(encrypt(&keys, "2030")),
+            code: Some(encrypt(&keys, "123")),
+        });
+        cipher.identity = Some(crate::models::IdentityData {
+            title: Some(encrypt(&keys, "Mr")),
+            first_name: Some(encrypt(&keys, "John")),
+            middle_name: None,
+            last_name: Some(encrypt(&keys, "Doe")),
+            email: Some(encrypt(&keys, "john@example.com")),
+            phone: Some(encrypt(&keys, "555-1234")),
+            company: Some(encrypt(&keys, "Example")),
+        });
+
+        let output = decrypt_cipher(&cipher, &keys).expect("decrypted output");
+        assert_eq!(output.folder_id.as_deref(), Some("folder-1"));
+        assert_eq!(output.favorite, Some(true));
+        assert_eq!(output.totp.as_deref(), Some("otp"));
+        assert_eq!(
+            output.card.as_ref().expect("card").number.as_deref(),
+            Some("4111111111111111")
+        );
+        assert_eq!(
+            output
+                .identity
+                .as_ref()
+                .expect("identity")
+                .first_name
+                .as_deref(),
+            Some("John")
+        );
+
+        cipher.card.as_mut().expect("card").number = Some("not-valid-ciphertext".to_string());
+        let err = decrypt_cipher(&cipher, &keys).expect_err("invalid card ciphertext must fail");
+        assert!(err.to_string().contains("card number"));
+    }
+
+    #[test]
+    fn ambiguous_org_and_collection_selectors_fail_closed() {
+        let profile = crate::models::Profile {
+            id: "user".to_string(),
+            email: "user@example.com".to_string(),
+            name: None,
+            key: None,
+            private_key: None,
+            organizations: vec![
+                crate::models::Organization {
+                    id: "org-1".to_string(),
+                    name: Some("duplicate".to_string()),
+                    key: None,
+                },
+                crate::models::Organization {
+                    id: "org-2".to_string(),
+                    name: Some("duplicate".to_string()),
+                    key: None,
+                },
+            ],
+        };
+        let err = resolve_org_id(&profile, "duplicate").expect_err("ambiguous org");
+        assert!(err.to_string().contains("matched 2"));
+
+        let mut keys = runtime_keys();
+        keys.org.insert("org-1".to_string(), test_keys());
+        let collections = vec![
+            crate::models::Collection {
+                id: "collection-1".to_string(),
+                name: encrypt(&keys.user, "duplicate"),
+                organization_id: "org-1".to_string(),
+            },
+            crate::models::Collection {
+                id: "collection-2".to_string(),
+                name: encrypt(&keys.user, "duplicate"),
+                organization_id: "org-1".to_string(),
+            },
+        ];
+        let err = resolve_collection_id(&collections, &keys, "duplicate", None)
+            .expect_err("ambiguous collection");
+        assert!(err.to_string().contains("matched 2"));
+
+        let cross_matches = vec![
+            crate::models::Collection {
+                id: "duplicate".to_string(),
+                name: encrypt(&keys.user, "other"),
+                organization_id: "org-1".to_string(),
+            },
+            crate::models::Collection {
+                id: "collection-3".to_string(),
+                name: encrypt(&keys.user, "duplicate"),
+                organization_id: "org-1".to_string(),
+            },
+        ];
+        assert!(
+            resolve_collection_id(&cross_matches, &keys, "duplicate", None).is_err(),
+            "an ID match and a different name match must be ambiguous"
+        );
+    }
+
+    #[test]
+    fn write_errors_redact_bearer_tokens_and_bound_messages() {
+        let error = map_write_error(anyhow::anyhow!("Bearer super-secret\n{}", "x".repeat(2000)));
+        let write_error = error.downcast_ref::<WriteCliError>().expect("write error");
+        let payload: Value = serde_json::from_str(&write_error.json).expect("error JSON");
+        let message = payload["error"]["message"].as_str().expect("message");
+        assert!(!message.contains("super-secret"));
+        assert!(message.contains("[REDACTED]"));
+        assert!(!message.contains('\n'));
+        assert!(message.len() <= MAX_ERROR_MESSAGE_BYTES);
     }
 }
