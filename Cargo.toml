@@ -25,7 +25,9 @@ sha2 = "=0.11.0"
 hmac = "=0.13.0"
 pbkdf2 = { version = "=0.13.0-rc.10", features = ["sha2"] }
 sha1 = "=0.11.0"
-rpassword = "7.4"
+percent-encoding = "2.3"
+url = "2.5"
+zeroize = "1.8"
 rsa = { version = "0.10.0-rc.17", features = ["sha2"] }
 
 [dev-dependencies]

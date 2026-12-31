@@ -391,10 +391,10 @@ fn resolve_cli_binary() -> Result<PathBuf> {
         "CARGO_BIN_EXE_vaultwarden-cli",
         "CARGO_BIN_EXE_vaultwarden_cli",
     ] {
-        if let Some(value) = std::env::var_os(key) {
-            if !value.is_empty() {
-                return Ok(PathBuf::from(value));
-            }
+        if let Some(value) = std::env::var_os(key)
+            && !value.is_empty()
+        {
+            return Ok(PathBuf::from(value));
         }
     }
 
