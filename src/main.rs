@@ -2,6 +2,7 @@ use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use std::io::Read;
 use vaultwarden_cli::commands;
+use zeroize::Zeroize;
 
 #[derive(Parser)]
 #[command(name = "vaultwarden-cli")]
@@ -74,11 +75,11 @@ enum Commands {
         format: String,
 
         /// Output only the username (shorthand for --format username)
-        #[arg(short = 'u', long)]
+        #[arg(short = 'u', long, conflicts_with = "password_only")]
         username_only: bool,
 
         /// Output only the password value (shorthand for --format value)
-        #[arg(short = 'p', long)]
+        #[arg(short = 'p', long, conflicts_with = "username_only")]
         password_only: bool,
 
         /// Filter by organization name or ID
@@ -101,11 +102,11 @@ enum Commands {
         format: String,
 
         /// Output only the username (shorthand for --format username)
-        #[arg(short = 'u', long)]
+        #[arg(short = 'u', long, conflicts_with = "password_only")]
         username_only: bool,
 
         /// Output only the password value (shorthand for --format value)
-        #[arg(short = 'p', long)]
+        #[arg(short = 'p', long, conflicts_with = "username_only")]
         password_only: bool,
 
         /// Filter by organization name or ID
@@ -266,6 +267,9 @@ enum WriteCommands {
         #[arg(long)]
         folder_id: Option<String>,
 
+        #[arg(long, conflicts_with = "folder_id")]
+        clear_folder: bool,
+
         #[arg(long)]
         favorite: Option<bool>,
 
@@ -286,14 +290,25 @@ fn effective_format(format: &str, username_only: bool, password_only: bool) -> &
 
 fn read_secret_from_stdin() -> Result<String> {
     let mut data = String::new();
-    std::io::stdin()
-        .read_to_string(&mut data)
-        .context("Failed to read secret from stdin")?;
-    let trimmed = data.trim_end_matches(['\n', '\r']).to_string();
+    let read_result = std::io::stdin().read_to_string(&mut data);
+    if let Err(error) = read_result {
+        data.zeroize();
+        return Err(error).context("Failed to read secret from stdin");
+    }
+
+    let mut trimmed = data.trim_end_matches(['\n', '\r']).to_string();
+    data.zeroize();
     if trimmed.is_empty() {
+        trimmed.zeroize();
         anyhow::bail!("No secret data found on stdin");
     }
     Ok(trimmed)
+}
+
+fn zeroize_secret_option(secret: &mut Option<String>) {
+    if let Some(secret) = secret {
+        secret.zeroize();
+    }
 }
 
 fn maybe_password_from_stdin(enabled: bool) -> Result<Option<String>> {
@@ -305,7 +320,7 @@ fn maybe_password_from_stdin(enabled: bool) -> Result<Option<String>> {
 }
 
 #[tokio::main]
-async fn main() {
+async fn main() -> std::process::ExitCode {
     let cli = Cli::parse();
 
     let profile = &cli.profile;
@@ -317,13 +332,16 @@ async fn main() {
                 client_id,
                 client_secret_stdin,
             } => {
-                let client_secret = if client_secret_stdin {
+                let mut client_secret = if client_secret_stdin {
                     Some(read_secret_from_stdin()?)
                 } else {
                     None
                 };
 
-                commands::login(profile, server, client_id, client_secret).await
+                let result =
+                    commands::login(profile, server, client_id, client_secret.as_deref()).await;
+                zeroize_secret_option(&mut client_secret);
+                result
             }
             Commands::Logout => commands::logout(profile).await,
             Commands::Status => commands::status(profile).await,
@@ -333,8 +351,8 @@ async fn main() {
                 org,
                 collection,
             } => {
-                let password = maybe_password_from_stdin(cli.password_stdin)?;
-                commands::list(
+                let mut password = maybe_password_from_stdin(cli.password_stdin)?;
+                let result = commands::list(
                     profile,
                     password.as_deref(),
                     r#type,
@@ -342,7 +360,9 @@ async fn main() {
                     org,
                     collection,
                 )
-                .await
+                .await;
+                zeroize_secret_option(&mut password);
+                result
             }
             Commands::Get {
                 item,
@@ -352,8 +372,8 @@ async fn main() {
                 org,
                 collection,
             } => {
-                let password = maybe_password_from_stdin(cli.password_stdin)?;
-                commands::get(
+                let mut password = maybe_password_from_stdin(cli.password_stdin)?;
+                let result = commands::get(
                     profile,
                     password.as_deref(),
                     &item,
@@ -361,7 +381,9 @@ async fn main() {
                     org,
                     collection,
                 )
-                .await
+                .await;
+                zeroize_secret_option(&mut password);
+                result
             }
             Commands::GetUri {
                 uri,
@@ -371,8 +393,8 @@ async fn main() {
                 org,
                 collection,
             } => {
-                let password = maybe_password_from_stdin(cli.password_stdin)?;
-                commands::get_by_uri(
+                let mut password = maybe_password_from_stdin(cli.password_stdin)?;
+                let result = commands::get_by_uri(
                     profile,
                     password.as_deref(),
                     &uri,
@@ -380,7 +402,9 @@ async fn main() {
                     org,
                     collection,
                 )
-                .await
+                .await;
+                zeroize_secret_option(&mut password);
+                result
             }
             Commands::Run {
                 name,
@@ -391,16 +415,13 @@ async fn main() {
                 info,
                 command,
             } => {
-                let password = maybe_password_from_stdin(cli.password_stdin)?;
-                let requested_items =
-                    if name.is_empty() && org.is_none() && folder.is_none() && collection.is_none()
-                    {
-                        item
-                    } else {
-                        name
-                    };
+                if !name.is_empty() && !item.is_empty() {
+                    anyhow::bail!("Use either --name or positional item arguments, not both");
+                }
 
-                commands::run_with_secrets(
+                let mut password = maybe_password_from_stdin(cli.password_stdin)?;
+                let requested_items = if !name.is_empty() { name } else { item };
+                let result = commands::run_with_secrets(
                     profile,
                     password.as_deref(),
                     commands::RunRequest {
@@ -413,11 +434,13 @@ async fn main() {
                         command: &command,
                     },
                 )
-                .await
+                .await;
+                zeroize_secret_option(&mut password);
+                result
             }
             Commands::RunUri { uri, info, command } => {
-                let password = maybe_password_from_stdin(cli.password_stdin)?;
-                commands::run_with_secrets(
+                let mut password = maybe_password_from_stdin(cli.password_stdin)?;
+                let result = commands::run_with_secrets(
                     profile,
                     password.as_deref(),
                     commands::RunRequest {
@@ -430,7 +453,9 @@ async fn main() {
                         command: &command,
                     },
                 )
-                .await
+                .await;
+                zeroize_secret_option(&mut password);
+                result
             }
             Commands::Write { command } => match command {
                 WriteCommands::Create { input, dry_run } => {
@@ -504,6 +529,7 @@ async fn main() {
                     id,
                     if_revision,
                     folder_id,
+                    clear_folder,
                     favorite,
                     dry_run,
                 } => {
@@ -513,6 +539,7 @@ async fn main() {
                         &id,
                         &if_revision,
                         folder_id.as_deref(),
+                        clear_folder,
                         favorite,
                         dry_run,
                     )
@@ -526,12 +553,13 @@ async fn main() {
     if let Err(e) = result {
         if let Some(write_error) = e.downcast_ref::<commands::WriteCliError>() {
             println!("{}", write_error.json);
-            std::process::exit(1);
+        } else {
+            eprintln!("Error: {:#}", e);
         }
-
-        eprintln!("Error: {:#}", e);
-        std::process::exit(1);
+        return std::process::ExitCode::FAILURE;
     }
+
+    std::process::ExitCode::SUCCESS
 }
 
 #[cfg(test)]

@@ -3,7 +3,7 @@ use serde_json::Value;
 use std::str::FromStr;
 
 // OAuth2 Token Response
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Deserialize)]
 pub struct TokenResponse {
     pub access_token: String,
     pub expires_in: i64,
@@ -18,6 +18,43 @@ pub struct TokenResponse {
     pub kdf: Option<u8>,
     #[serde(alias = "KdfIterations", alias = "kdfIterations")]
     pub kdf_iterations: Option<u32>,
+}
+
+impl std::fmt::Debug for TokenResponse {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let refresh_token = self.refresh_token.as_ref().map(|_| "[REDACTED]");
+        let key = self.key.as_ref().map(|_| "[REDACTED]");
+        let private_key = self.private_key.as_ref().map(|_| "[REDACTED]");
+
+        f.debug_struct("TokenResponse")
+            .field("access_token", &"[REDACTED]")
+            .field("expires_in", &self.expires_in)
+            .field("token_type", &self.token_type)
+            .field("refresh_token", &refresh_token)
+            .field("scope", &self.scope)
+            .field("key", &key)
+            .field("private_key", &private_key)
+            .field("kdf", &self.kdf)
+            .field("kdf_iterations", &self.kdf_iterations)
+            .finish()
+    }
+}
+
+impl Drop for TokenResponse {
+    fn drop(&mut self) {
+        use zeroize::Zeroize;
+
+        self.access_token.zeroize();
+        if let Some(value) = &mut self.refresh_token {
+            value.zeroize();
+        }
+        if let Some(value) = &mut self.key {
+            value.zeroize();
+        }
+        if let Some(value) = &mut self.private_key {
+            value.zeroize();
+        }
+    }
 }
 
 // Sync Response - contains all vault data
@@ -175,6 +212,10 @@ pub struct Cipher {
     // Handle nested data structure (Vaultwarden format)
     #[serde(alias = "Data", alias = "data")]
     pub data: Option<CipherData>,
+    #[serde(alias = "DeletedDate", alias = "deletedDate")]
+    pub deleted_date: Option<String>,
+    #[serde(alias = "PasswordHistory", alias = "passwordHistory")]
+    pub password_history: Option<Vec<Value>>,
 }
 
 // Nested cipher data (Vaultwarden returns data in this nested format)
@@ -246,20 +287,51 @@ impl Cipher {
 
     // Get URI from login or nested data
     pub fn get_uri(&self) -> Option<&str> {
-        let direct = self
-            .login
+        self.get_all_uris().into_iter().next()
+    }
+
+    pub fn is_deleted(&self) -> bool {
+        self.deleted_date
+            .as_deref()
+            .is_some_and(|date| !date.trim().is_empty())
+    }
+
+    pub fn get_all_uris(&self) -> Vec<&str> {
+        fn push_unique<'a>(uris: &mut Vec<&'a str>, uri: Option<&'a str>) {
+            if let Some(uri) = uri
+                && !uri.trim().is_empty()
+                && !uris.contains(&uri)
+            {
+                uris.push(uri);
+            }
+        }
+
+        let mut uris = Vec::new();
+        if let Some(login_uris) = self.login.as_ref().and_then(|login| login.uris.as_ref()) {
+            for entry in login_uris {
+                push_unique(&mut uris, entry.uri.as_deref());
+            }
+        }
+
+        if uris.is_empty()
+            && let Some(data) = self.data.as_ref()
+        {
+            push_unique(&mut uris, data.uri.as_deref());
+            if let Some(data_uris) = data.uris.as_ref() {
+                for entry in data_uris {
+                    push_unique(&mut uris, entry.uri.as_deref());
+                }
+            }
+        }
+
+        uris
+    }
+
+    pub fn get_totp(&self) -> Option<&str> {
+        self.login
             .as_ref()
-            .and_then(|l| l.uris.as_ref())
-            .and_then(|uris| uris.first())
-            .and_then(|u| u.uri.as_deref());
-        self.resolve_field(direct, |d| {
-            d.uri.as_deref().or_else(|| {
-                d.uris
-                    .as_ref()
-                    .and_then(|uris| uris.first())
-                    .and_then(|u| u.uri.as_deref())
-            })
-        })
+            .and_then(|login| login.totp.as_deref())
+            .or_else(|| self.data.as_ref().and_then(|data| data.totp.as_deref()))
     }
 
     // Get notes
@@ -341,7 +413,12 @@ pub struct SshKeyData {
     pub private_key: Option<String>,
     #[serde(alias = "PublicKey", alias = "publicKey")]
     pub public_key: Option<String>,
-    #[serde(alias = "Fingerprint", alias = "fingerprint")]
+    #[serde(
+        alias = "KeyFingerprint",
+        alias = "keyFingerprint",
+        alias = "Fingerprint",
+        alias = "fingerprint"
+    )]
     pub fingerprint: Option<String>,
 }
 
@@ -355,6 +432,40 @@ pub struct FieldData {
     pub r#type: u8, // 0=Text, 1=Hidden, 2=Boolean, 3=Linked
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct CardOutput {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cardholder_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub brand: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub number: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub exp_month: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub exp_year: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub code: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct IdentityOutput {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub first_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub middle_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub email: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub phone: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub company: Option<String>,
+}
+
 // Simplified cipher output for display (decrypted)
 #[derive(Debug, Clone, Serialize)]
 pub struct CipherOutput {
@@ -362,6 +473,16 @@ pub struct CipherOutput {
     #[serde(rename = "type")]
     pub cipher_type: String,
     pub name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub folder_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub favorite: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub totp: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub card: Option<CardOutput>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub identity: Option<IdentityOutput>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub username: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -565,6 +686,8 @@ mod tests {
                 name: Some("encrypted-name".to_string()),
                 notes: Some("encrypted-notes".to_string()),
                 folder_id: None,
+                deleted_date: None,
+                password_history: None,
                 collection_ids: Vec::new(),
                 login: Some(LoginData {
                     username: Some("encrypted-username".to_string()),
@@ -600,6 +723,8 @@ mod tests {
                 name: None,
                 notes: None,
                 folder_id: None,
+                deleted_date: None,
+                password_history: None,
                 collection_ids: Vec::new(),
                 login: None,
                 card: None,
@@ -690,6 +815,8 @@ mod tests {
                 name: None,
                 notes: None,
                 folder_id: None,
+                deleted_date: None,
+                password_history: None,
                 collection_ids: Vec::new(),
                 login: None,
                 card: None,
@@ -751,6 +878,8 @@ mod tests {
                 name: None,
                 notes: None,
                 folder_id: None,
+                deleted_date: None,
+                password_history: None,
                 collection_ids: Vec::new(),
                 login: None,
                 card: None,
@@ -1027,6 +1156,111 @@ mod tests {
         }
     }
 
+    mod hardening_tests {
+        use super::*;
+
+        #[test]
+        fn ssh_key_fingerprint_aliases_are_deserialized() {
+            for alias in ["keyFingerprint", "KeyFingerprint"] {
+                let json = format!(r#"{{"{alias}":"sha256:fingerprint"}}"#);
+                let key: SshKeyData = serde_json::from_str(&json).unwrap();
+                assert_eq!(key.fingerprint.as_deref(), Some("sha256:fingerprint"));
+            }
+        }
+
+        #[test]
+        fn deleted_date_determines_soft_delete_state() {
+            let mut cipher: Cipher = serde_json::from_str(r#"{"id":"id","type":1}"#).unwrap();
+            assert!(!cipher.is_deleted());
+
+            cipher.deleted_date = Some(String::new());
+            assert!(!cipher.is_deleted());
+            cipher.deleted_date = Some(" \t ".to_string());
+            assert!(!cipher.is_deleted());
+            cipher.deleted_date = Some("2026-01-02T03:04:05Z".to_string());
+            assert!(cipher.is_deleted());
+        }
+
+        #[test]
+        fn all_uris_preserve_order_and_remove_duplicates() {
+            let cipher: Cipher = serde_json::from_str(
+                r#"{
+                    "id":"id",
+                    "type":1,
+                    "login":{"uris":[
+                        {"uri":"https://one.example"},
+                        {"uri":""},
+                        {"uri":"https://two.example"},
+                        {"uri":"https://one.example"}
+                    ]}
+                }"#,
+            )
+            .unwrap();
+            assert_eq!(
+                cipher.get_all_uris(),
+                vec!["https://one.example", "https://two.example"]
+            );
+
+            let nested: Cipher = serde_json::from_str(
+                r#"{
+                    "id":"nested",
+                    "type":1,
+                    "data":{
+                        "uri":"https://one.example",
+                        "uris":[
+                            {"uri":"https://one.example"},
+                            {"uri":"https://two.example"},
+                            {"uri":"  "}
+                        ]
+                    }
+                }"#,
+            )
+            .unwrap();
+            assert_eq!(
+                nested.get_all_uris(),
+                vec!["https://one.example", "https://two.example"]
+            );
+        }
+
+        #[test]
+        fn totp_uses_direct_login_then_nested_data() {
+            let direct: Cipher = serde_json::from_str(
+                r#"{"id":"id","type":1,"login":{"totp":"direct"},"data":{"totp":"nested"}}"#,
+            )
+            .unwrap();
+            assert_eq!(direct.get_totp(), Some("direct"));
+
+            let nested: Cipher =
+                serde_json::from_str(r#"{"id":"id","type":1,"data":{"totp":"nested"}}"#).unwrap();
+            assert_eq!(nested.get_totp(), Some("nested"));
+        }
+
+        #[test]
+        fn token_response_debug_redacts_secrets() {
+            let response: TokenResponse = serde_json::from_str(
+                r#"{
+                    "access_token":"access-secret",
+                    "expires_in":3600,
+                    "token_type":"Bearer",
+                    "refresh_token":"refresh-secret",
+                    "key":"key-secret",
+                    "privateKey":"private-secret"
+                }"#,
+            )
+            .unwrap();
+            let debug = format!("{response:?}");
+            assert!(debug.contains("[REDACTED]"));
+            for secret in [
+                "access-secret",
+                "refresh-secret",
+                "key-secret",
+                "private-secret",
+            ] {
+                assert!(!debug.contains(secret));
+            }
+        }
+    }
+
     // Serialization tests
     mod serialization_tests {
         use super::*;
@@ -1037,6 +1271,11 @@ mod tests {
                 id: "test-id".to_string(),
                 cipher_type: "login".to_string(),
                 name: "Test Login".to_string(),
+                folder_id: None,
+                favorite: None,
+                totp: None,
+                card: None,
+                identity: None,
                 username: Some("user@example.com".to_string()),
                 password: Some("secret".to_string()),
                 uri: Some("https://example.com".to_string()),
@@ -1061,6 +1300,11 @@ mod tests {
                 id: "test-id".to_string(),
                 cipher_type: "login".to_string(),
                 name: "Test".to_string(),
+                folder_id: None,
+                favorite: None,
+                totp: None,
+                card: None,
+                identity: None,
                 username: None,
                 password: None,
                 uri: None,
