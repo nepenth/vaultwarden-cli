@@ -184,7 +184,7 @@ jobs:
       - name: Detect release tag
         id: detect
         run: |
-          tag=$(git tag --points-at "${GITHUB_SHA}" | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | head -n1 || true)
+          tag=$(git tag --points-at "${GITHUB_SHA}" | grep -E '^agent-v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$' | head -n1 || true)
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
 
   release:

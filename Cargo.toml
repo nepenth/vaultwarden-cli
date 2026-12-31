@@ -1,6 +1,6 @@
 [package]
 name = "vaultwarden-cli"
-version = "0.5.4"
+version = "0.6.0"
 edition = "2024"
 description = "Agent-first Vaultwarden CLI for Linux/macOS with secure multi-tenant retrieval and write workflows"
 authors = ["Haydon Ryan", "AI coders and agents"]
@@ -48,6 +48,6 @@ sign-tag = false
 push = true
 tag = true
 publish = false
-tag-name = "v{{version}}"
-tag-message = "release: v{{version}}"
-pre-release-commit-message = "release: v{{version}}"
+tag-name = "agent-v{{version}}"
+tag-message = "release: agent-v{{version}}"
+pre-release-commit-message = "release: agent-v{{version}}"

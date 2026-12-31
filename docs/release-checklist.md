@@ -7,6 +7,11 @@
 - `cargo test`
 - `cargo test --test agent_first_cli`
 
+## Release Tagging
+
+- Use fork-distinct `agent-v<semver>` tags (for example, `agent-v0.6.0`) configured under `[package.metadata.release]` in `Cargo.toml` so fork releases never collide with upstream `vX.Y.Z` tags.
+- The CI `detect-release-tag` job only triggers releases for tags matching `^agent-v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$`.
+
 ## Security Gates
 
 - Run `./scripts/security-regression.sh`; it runs `cargo test --test agent_first_cli`, `cargo test --test write_api_contract`, and `cargo test --lib`, plus global/login `--help` checks for stdin-only secret flags and legacy-flag rejection.
