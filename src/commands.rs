@@ -419,10 +419,7 @@ fn derive_runtime_keys(config: &Config, password: &str) -> Result<RuntimeKeys> {
         .context("Encrypted key missing from profile. Run login again.")?;
 
     let iterations = config.kdf_iterations.unwrap_or(600000);
-    if iterations == 0 {
-        anyhow::bail!("KDF iterations must be greater than zero");
-    }
-    let mut master_key = CryptoKeys::derive_master_key(password, email, iterations);
+    let mut master_key = CryptoKeys::derive_master_key_checked(password, email, iterations)?;
     let decrypted_user = CryptoKeys::decrypt_symmetric_key(&master_key, encrypted_key);
     master_key.zeroize();
     let user = decrypted_user.context("Failed to decrypt vault key. Check master password.")?;

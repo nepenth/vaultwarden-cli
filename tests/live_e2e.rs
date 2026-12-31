@@ -568,6 +568,7 @@ fn load_access_token(temp_home: &Path, profile: &str) -> Result<String> {
         serde_json::from_str(&raw).context("Failed to parse cached profile config")?;
     config
         .access_token
+        .clone()
         .context("Missing access token in cached live e2e profile config")
 }
 
