@@ -163,13 +163,23 @@ impl CleanupGuard {
         let api = ApiClient::new(&server)?;
         let runtime = tokio::runtime::Runtime::new().context("Failed to create cleanup runtime")?;
 
-        for cipher_id in self.created_cipher_ids.drain(..).rev() {
-            runtime
-                .block_on(api.delete_cipher(&access_token, &cipher_id))
-                .with_context(|| format!("Failed to delete live e2e cipher {}", cipher_id))?;
+        let cipher_ids = std::mem::take(&mut self.created_cipher_ids);
+        let mut failed_ids = Vec::new();
+        let mut errors = Vec::new();
+        for cipher_id in cipher_ids.iter().rev() {
+            if let Err(err) = runtime.block_on(api.delete_cipher(&access_token, cipher_id)) {
+                failed_ids.push(cipher_id.clone());
+                errors.push(format!("{}: {:#}", cipher_id, err));
+            }
         }
+        failed_ids.reverse();
+        self.created_cipher_ids = failed_ids;
 
-        Ok(())
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            bail!("Failed to delete live e2e ciphers: {}", errors.join("; "))
+        }
     }
 }
 
@@ -391,10 +401,10 @@ fn resolve_cli_binary() -> Result<PathBuf> {
         "CARGO_BIN_EXE_vaultwarden-cli",
         "CARGO_BIN_EXE_vaultwarden_cli",
     ] {
-        if let Some(value) = std::env::var_os(key) {
-            if !value.is_empty() {
-                return Ok(PathBuf::from(value));
-            }
+        if let Some(value) = std::env::var_os(key)
+            && !value.is_empty()
+        {
+            return Ok(PathBuf::from(value));
         }
     }
 
@@ -413,6 +423,42 @@ fn resolve_cli_binary() -> Result<PathBuf> {
     )
 }
 
+fn sanitize_error_stderr(
+    stderr: &[u8],
+    stdin_data: Option<&str>,
+    extra_env: &[(String, String)],
+) -> String {
+    let mut text = String::from_utf8_lossy(stderr).into_owned();
+    if let Some(input) = stdin_data
+        && let Some((secret, _)) = input.split_once('\n')
+    {
+        let secret = secret.trim_end_matches('\r');
+        if !secret.is_empty() {
+            text = text.replace(secret, "[REDACTED]");
+        }
+    }
+    for (name, value) in extra_env {
+        if (name.contains("SECRET") || name.contains("PASSWORD") || name.contains("TOKEN"))
+            && !value.is_empty()
+        {
+            text = text.replace(value, "[REDACTED]");
+        }
+    }
+
+    let mut sanitized = String::new();
+    let mut words = text.split_whitespace().peekable();
+    while let Some(word) = words.next() {
+        if word.eq_ignore_ascii_case("bearer") {
+            sanitized.push_str("Bearer [REDACTED]");
+            words.next();
+        } else {
+            sanitized.push_str(word);
+        }
+        sanitized.push(' ');
+    }
+    sanitized.trim().chars().take(512).collect::<String>()
+}
+
 fn run_cli(
     temp_home: &TempDir,
     label: &str,
@@ -427,6 +473,10 @@ fn run_cli(
     command.env("HOME", temp_home.path());
     command.env("XDG_CONFIG_HOME", temp_home.path());
     command.env_remove("VAULTWARDEN_PROFILE");
+    command.env_remove("VW_LIVE_E2E_CLIENT_SECRET");
+    command.env_remove("VW_LIVE_E2E_MASTER_PASSWORD");
+    command.env_remove("VW_LIVE_E2E_CLIENT_SECRET_FILE");
+    command.env_remove("VW_LIVE_E2E_MASTER_PASSWORD_FILE");
 
     for (key, value) in extra_env {
         command.env(key, value);
@@ -455,15 +505,12 @@ fn run_cli(
         .with_context(|| format!("Failed to wait for {label} command"))?;
 
     if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-        let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
-
-        if !stderr.is_empty() || !stdout.is_empty() {
+        let stderr = sanitize_error_stderr(&output.stderr, stdin_data, extra_env);
+        if !stderr.is_empty() {
             bail!(
-                "{label} command failed with status {} (stderr: {:?}, stdout: {:?})",
+                "{label} command failed with status {} (stderr: {:?})",
                 output.status,
-                stderr,
-                stdout
+                stderr
             );
         }
 
@@ -521,6 +568,7 @@ fn load_access_token(temp_home: &Path, profile: &str) -> Result<String> {
         serde_json::from_str(&raw).context("Failed to parse cached profile config")?;
     config
         .access_token
+        .clone()
         .context("Missing access token in cached live e2e profile config")
 }
 
@@ -1621,14 +1669,14 @@ fn run_full_flow(
     let personal_env_prefix = sanitize_env_name(&personal_login_name);
     ensure(
         env_output.contains(&format!(
-            "export {}_USERNAME=\"{}\"",
+            "export {}_USERNAME='{}'",
             personal_env_prefix, personal_username
         )),
         "get --format env did not include the expected username export",
     )?;
     ensure(
         env_output.contains(&format!(
-            "export {}_PASSWORD=\"{}\"",
+            "export {}_PASSWORD='{}'",
             personal_env_prefix, PERSONAL_LOGIN_PASSWORD
         )),
         "get --format env did not include the expected password export",

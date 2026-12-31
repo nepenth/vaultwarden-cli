@@ -38,6 +38,10 @@ Agent-first, Rust-native CLI for [Vaultwarden](https://github.com/dani-garcia/va
 - Server URLs must use `https://` unless they target localhost or another loopback address for local testing.
 - HTTP requests use bounded connect/request timeouts so stalled agent workflows fail instead of hanging indefinitely.
 
+7. KDF compatibility
+- Only PBKDF2-SHA256 is supported for vault key derivation.
+- Argon2id accounts are rejected with an explicit error.
+
 ## Installation
 
 ```bash
@@ -84,7 +88,9 @@ Wrapper/orchestrator rule:
 
 ## Retrieval Commands
 
-Lookup commands fail closed on ambiguity. If multiple items share the same exact name or URI substring match, narrow the selector or use the cipher ID.
+Lookup commands fail closed on ambiguity. If multiple items share the same exact name or URI match, narrow the selector or use the cipher ID.
+
+URI host matching accepts only an exact host or a subdomain separated by a dot boundary. Lookalike hosts such as `example.com.evil.test` and `notexample.com` are rejected, empty queries are rejected, and all URIs on an item are checked. Soft-deleted/trashed items are excluded from retrieval and run operations.
 
 Provide master password on stdin:
 
@@ -100,12 +106,16 @@ printf '%s' "$VAULTWARDEN_PASSWORD" | \
   vaultwarden-cli --profile agent-alpha --password-stdin get "My Login"
 ```
 
+`--format env` emits POSIX single-quoted `export` assignments (for example, `export USERNAME='alice'`), suitable for shell-based orchestration. Treat the output as sensitive because it can contain decrypted values.
+
 Run with injected env vars:
 
 ```bash
 printf '%s' "$VAULTWARDEN_PASSWORD" | \
   vaultwarden-cli --profile agent-alpha --password-stdin run --name "My Login" -- ./deploy.sh
 ```
+
+`run` rejects combining `--name` with positional selectors; choose either a named selector or positional selectors.
 
 ## Write Commands (JSON v1)
 
@@ -178,6 +188,8 @@ printf '%s' "$VAULTWARDEN_PASSWORD" | \
     write move --id "<cipher_id>" --if-revision "<revisionDate>" --folder-id "<folder_id>" --favorite true
 ```
 
+Use `write move --clear-folder` to remove an item's folder assignment. Omitting `--folder-id` preserves the existing folder unless `--clear-folder` is explicitly supplied.
+
 ## Write Output Contract
 
 Success:
@@ -241,6 +253,8 @@ Local live end-to-end testing against a real Vaultwarden account is available th
 ```bash
 ./scripts/live-e2e.sh
 ```
+
+The wrapper checks that `.env.live-e2e.local` and file-backed secret inputs are not group/other accessible (use mode `600`). Decrypted test output is captured by default; set `VW_LIVE_E2E_NOCAPTURE=1` only when you intentionally need `--nocapture`.
 
 See [docs/live-e2e.md](docs/live-e2e.md) for setup and safety guidance. Use the committed [.env.live-e2e.example](.env.live-e2e.example) and [docs/live-e2e.fixture.example.json](docs/live-e2e.fixture.example.json) as templates, and keep your real `.env.live-e2e.local` and `.live-e2e/fixture.json` untracked.
 

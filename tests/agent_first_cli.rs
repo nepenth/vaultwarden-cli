@@ -93,3 +93,93 @@ fn write_create_requires_password_stdin_with_stdin_input() {
     .stdout(predicate::str::contains("\"code\": \"VALIDATION_ERROR\""))
     .stdout(predicate::str::contains("--password-stdin is required"));
 }
+
+#[test]
+fn run_rejects_name_and_positional_item_together() {
+    let (mut cmd, _tmp) = command_with_temp_home();
+    cmd.args([
+        "--profile",
+        "agent-alpha",
+        "run",
+        "--name",
+        "named-item",
+        "positional-item",
+    ])
+    .assert()
+    .failure()
+    .stderr(predicate::str::contains(
+        "Use either --name or positional item arguments, not both",
+    ));
+}
+
+#[test]
+fn get_rejects_username_and_password_only_together() {
+    let (mut cmd, _tmp) = command_with_temp_home();
+    cmd.args(["--profile", "agent-alpha", "get", "-u", "-p", "item"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("cannot be used with"))
+        .stderr(predicate::str::contains("--username-only"))
+        .stderr(predicate::str::contains("--password-only"));
+}
+
+#[test]
+fn get_uri_rejects_username_and_password_only_together() {
+    let (mut cmd, _tmp) = command_with_temp_home();
+    cmd.args([
+        "--profile",
+        "agent-alpha",
+        "get-uri",
+        "-u",
+        "-p",
+        "https://example.com",
+    ])
+    .assert()
+    .failure()
+    .stderr(predicate::str::contains("cannot be used with"))
+    .stderr(predicate::str::contains("--username-only"))
+    .stderr(predicate::str::contains("--password-only"));
+}
+
+#[test]
+fn write_move_rejects_folder_id_and_clear_folder_together() {
+    let (mut cmd, _tmp) = command_with_temp_home();
+    cmd.args([
+        "--profile",
+        "agent-alpha",
+        "write",
+        "move",
+        "--id",
+        "cipher-id",
+        "--if-revision",
+        "2026-04-21T00:00:00Z",
+        "--folder-id",
+        "folder-id",
+        "--clear-folder",
+    ])
+    .assert()
+    .failure()
+    .stderr(predicate::str::contains("cannot be used with"))
+    .stderr(predicate::str::contains("--folder-id"))
+    .stderr(predicate::str::contains("--clear-folder"));
+}
+
+#[test]
+fn get_and_run_errors_do_not_recommend_legacy_secret_flags() {
+    for args in [
+        vec!["--profile", "agent-alpha", "get", "item"],
+        vec!["--profile", "agent-alpha", "run", "--name", "item"],
+    ] {
+        let (mut cmd, _tmp) = command_with_temp_home();
+        let output = cmd.args(args).output().expect("command should run");
+        assert!(!output.status.success());
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!stderr.contains("--password or"), "stderr: {stderr}");
+        assert!(!stderr.contains("--client-secret or"), "stderr: {stderr}");
+        assert!(!stderr.contains("VAULTWARDEN_PASSWORD"), "stderr: {stderr}");
+        assert!(
+            !stderr.contains("VAULTWARDEN_CLIENT_SECRET"),
+            "stderr: {stderr}"
+        );
+    }
+}

@@ -5,8 +5,8 @@
 # Advisory IDs to ignore (document why each is acceptable)
 ignore = [
     # RUSTSEC-2023-0071: RSA Marvin Attack (timing sidechannel)
-    # Accepted risk: This CLI tool is not exposed to network-based timing attacks.
-    # The RSA operations are used for local credential encryption/decryption only.
+    # Accepted risk: rsa is a direct dependency used for local RSA-OAEP decryption only.
+    # This CLI tool is not exposed to network-based timing attacks.
     # Will upgrade once a fixed version is available.
     "RUSTSEC-2023-0071",
 ]
