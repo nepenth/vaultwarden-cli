@@ -74,6 +74,14 @@ security_rules:
 5. Treat `AMBIGUOUS_MATCH` and `CONFLICT_STALE_REVISION` as safety stops, not soft warnings.
 6. Use `https://` server URLs unless the target is a localhost or loopback test server.
 
+## Behavior Contract for Downstream Agents
+
+- `write move --clear-folder` clears an item's folder assignment; omitting `--folder-id` preserves the existing folder unless `--clear-folder` is explicitly supplied.
+- `--format env` emits POSIX single-quoted `export` assignments. Treat the output as sensitive.
+- URI host matching accepts only an exact host or a subdomain at a dot boundary, rejects empty queries and lookalike hosts, and checks all URIs on an item.
+- Only PBKDF2-SHA256 is supported; Argon2id accounts are rejected with an explicit error.
+- Soft-deleted/trashed items are excluded, and `run` rejects combining `--name` with positional selectors.
+
 ## Master Agent Setup Workflow
 
 1. Clone and build:

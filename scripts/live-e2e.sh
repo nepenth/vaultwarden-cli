@@ -4,7 +4,25 @@ set -euo pipefail
 repo_root="$(git rev-parse --show-toplevel)"
 cd "$repo_root"
 
+check_secret_file_permissions() {
+  local file="$1"
+  local mode
+
+  if [[ "$(uname -s)" == "Darwin" ]]; then
+    mode="$(stat -f '%Lp' "$file")"
+  else
+    mode="$(stat -c '%a' "$file")"
+  fi
+
+  if (( (8#$mode & 077) != 0 )); then
+    printf 'Secret file %s is group/other accessible (mode %s); run chmod 600 %s.\n' \
+      "$file" "$mode" "$file" >&2
+    exit 1
+  fi
+}
+
 if [[ -f .env.live-e2e.local ]]; then
+  check_secret_file_permissions .env.live-e2e.local
   set -a
   # shellcheck disable=SC1091
   source ./.env.live-e2e.local
@@ -27,6 +45,7 @@ resolve_var() {
       printf 'Secret file for %s is not readable: %s\n' "$name" "$file" >&2
       exit 1
     fi
+    check_secret_file_permissions "$file"
     export "$name"="$(<"$file")"
   fi
 
@@ -50,4 +69,9 @@ if [[ ! -r "$VW_LIVE_E2E_FIXTURE_FILE" ]]; then
   exit 1
 fi
 
-cargo test --test live_e2e "$@" -- --ignored --nocapture
+cargo_test_args=(-- --ignored)
+if [[ "${VW_LIVE_E2E_NOCAPTURE:-0}" == "1" ]]; then
+  cargo_test_args+=(--nocapture)
+fi
+
+cargo test --test live_e2e "$@" "${cargo_test_args[@]}"
