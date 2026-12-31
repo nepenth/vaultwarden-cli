@@ -1,9 +1,9 @@
 use crate::config::Config;
 use crate::models::{Cipher, CipherListResponse, SyncResponse, TokenResponse};
 use anyhow::{Context, Result};
-use reqwest::Client;
+use percent_encoding::{AsciiSet, CONTROLS, utf8_percent_encode};
+use reqwest::{Client, Response};
 use serde_json::{Value, json};
-use std::net::IpAddr;
 use std::time::Duration;
 
 #[derive(Debug, thiserror::Error)]
@@ -21,6 +21,27 @@ pub struct ApiClient {
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+const API_ERROR_BODY_LIMIT_BYTES: usize = 4096;
+const API_TOKEN_RESPONSE_BODY_LIMIT_BYTES: usize = 1024 * 1024;
+const API_SUCCESS_BODY_LIMIT_BYTES: usize = 16 * 1024 * 1024;
+
+const PATH_SEGMENT_ENCODE_SET: &AsciiSet = &CONTROLS
+    .add(b' ')
+    .add(b'"')
+    .add(b'#')
+    .add(b'<')
+    .add(b'>')
+    .add(b'?')
+    .add(b'`')
+    .add(b'{')
+    .add(b'}')
+    .add(b'/')
+    .add(b'\\')
+    .add(b'^')
+    .add(b'[')
+    .add(b']')
+    .add(b'|')
+    .add(b'%');
 
 /// Vaultwarden 1.37+ requires `encryptedFor` (the authenticated user id) on
 /// cipher create and update. Older servers ignore unknown fields, so always
@@ -45,12 +66,71 @@ fn with_encrypted_for(access_token: &str, payload: &Value) -> Value {
     body
 }
 
-fn is_loopback_host(host: &str) -> bool {
-    host.eq_ignore_ascii_case("localhost")
-        || host
-            .parse::<IpAddr>()
-            .map(|ip| ip.is_loopback())
-            .unwrap_or(false)
+fn is_loopback_host(host: url::Host<&str>) -> bool {
+    match host {
+        url::Host::Domain(domain) => domain.eq_ignore_ascii_case("localhost"),
+        url::Host::Ipv4(ip) => ip.is_loopback(),
+        url::Host::Ipv6(ip) => ip.is_loopback(),
+    }
+}
+
+fn encode_path_segment(id: &str) -> Result<String> {
+    if id.is_empty() {
+        anyhow::bail!("ID must not be empty");
+    }
+
+    Ok(utf8_percent_encode(id, PATH_SEGMENT_ENCODE_SET).to_string())
+}
+
+fn sanitize_error_body_snippet(body: &[u8]) -> String {
+    String::from_utf8_lossy(body)
+        .chars()
+        .flat_map(char::escape_default)
+        .collect()
+}
+
+async fn read_bounded_body(response: &mut Response, limit: usize) -> Result<(Vec<u8>, bool)> {
+    let mut body = Vec::with_capacity(limit.min(8 * 1024));
+    let mut truncated = false;
+
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .context("Failed to read HTTP response body")?
+    {
+        let chunk = chunk.as_ref();
+        let remaining = limit.saturating_sub(body.len());
+        if chunk.len() > remaining {
+            body.extend_from_slice(&chunk[..remaining]);
+            truncated = true;
+            break;
+        }
+        body.extend_from_slice(chunk);
+    }
+
+    Ok((body, truncated))
+}
+
+async fn read_error_body(response: &mut Response) -> Result<String> {
+    let (body, truncated) = read_bounded_body(response, API_ERROR_BODY_LIMIT_BYTES).await?;
+    let mut snippet = sanitize_error_body_snippet(&body);
+    if truncated {
+        snippet.push_str(" [truncated after 4096 bytes]");
+    }
+    Ok(snippet)
+}
+
+async fn read_json_body<T: serde::de::DeserializeOwned>(
+    response: &mut Response,
+    limit: usize,
+    parse_context: &str,
+) -> Result<T> {
+    let (body, truncated) = read_bounded_body(response, limit).await?;
+    if truncated {
+        anyhow::bail!("Response body exceeds {limit} bytes");
+    }
+
+    serde_json::from_slice(&body).with_context(|| parse_context.to_string())
 }
 
 impl ApiClient {
@@ -60,7 +140,7 @@ impl ApiClient {
 
         if scheme == "http" {
             let host = parsed_url
-                .host_str()
+                .host()
                 .context("Server URL must include a host")?;
             if !is_loopback_host(host) {
                 anyhow::bail!(
@@ -69,6 +149,10 @@ impl ApiClient {
             }
         } else if scheme != "https" {
             anyhow::bail!("Unsupported server URL scheme '{}'", scheme);
+        }
+
+        if parsed_url.query().is_some() || parsed_url.fragment().is_some() {
+            anyhow::bail!("Server URL must not include a query or fragment");
         }
 
         if !parsed_url.username().is_empty() || parsed_url.password().is_some() {
@@ -81,6 +165,7 @@ impl ApiClient {
             reqwest::header::HeaderValue::from_static("2026.10.1"),
         );
         let client = Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(CONNECT_TIMEOUT)
             .timeout(REQUEST_TIMEOUT)
             .default_headers(headers)
@@ -179,9 +264,10 @@ impl ApiClient {
         cipher_id: &str,
         payload: &Value,
     ) -> Result<Cipher> {
+        let encoded_cipher_id = encode_path_segment(cipher_id)?;
         let payload = with_encrypted_for(access_token, payload);
         self.put_json(
-            &format!("/api/ciphers/{}", cipher_id),
+            &format!("/api/ciphers/{}", encoded_cipher_id),
             access_token,
             &payload,
             "cipher update",
@@ -220,8 +306,9 @@ impl ApiClient {
         cipher_id: &str,
         collection_ids: &[String],
     ) -> Result<Value> {
+        let encoded_cipher_id = encode_path_segment(cipher_id)?;
         self.put_json(
-            &format!("/api/ciphers/{}/collections_v2", cipher_id),
+            &format!("/api/ciphers/{}/collections_v2", encoded_cipher_id),
             access_token,
             &json!({ "collectionIds": collection_ids }),
             "collections_v2 update",
@@ -238,8 +325,9 @@ impl ApiClient {
         folder_id: Option<&str>,
         favorite: bool,
     ) -> Result<Cipher> {
+        let encoded_cipher_id = encode_path_segment(cipher_id)?;
         self.put_json(
-            &format!("/api/ciphers/{}/partial", cipher_id),
+            &format!("/api/ciphers/{}/partial", encoded_cipher_id),
             access_token,
             &json!({
                 "folderId": folder_id,
@@ -253,8 +341,9 @@ impl ApiClient {
     }
 
     pub async fn delete_cipher(&self, access_token: &str, cipher_id: &str) -> Result<()> {
-        let url = format!("{}/api/ciphers/{}", self.base_url, cipher_id);
-        let response = self
+        let encoded_cipher_id = encode_path_segment(cipher_id)?;
+        let url = format!("{}/api/ciphers/{}", self.base_url, encoded_cipher_id);
+        let mut response = self
             .client
             .delete(&url)
             .bearer_auth(access_token)
@@ -264,7 +353,7 @@ impl ApiClient {
 
         if !response.status().is_success() {
             let status = response.status();
-            let body = response.text().await.unwrap_or_default();
+            let body = read_error_body(&mut response).await?;
             return Err(ApiErrorDetail {
                 operation: "Cipher delete".to_string(),
                 status: status.as_u16(),
@@ -299,7 +388,7 @@ impl ApiClient {
         parse_context: &str,
     ) -> Result<T> {
         let url = format!("{}{}", self.base_url, path);
-        let response = self
+        let mut response = self
             .client
             .post(&url)
             .form(params)
@@ -309,7 +398,7 @@ impl ApiClient {
 
         if !response.status().is_success() {
             let status = response.status();
-            let body = response.text().await.unwrap_or_default();
+            let body = read_error_body(&mut response).await?;
             return Err(ApiErrorDetail {
                 operation: error_prefix.to_string(),
                 status: status.as_u16(),
@@ -318,10 +407,12 @@ impl ApiClient {
             .into());
         }
 
-        response
-            .json::<T>()
-            .await
-            .with_context(|| parse_context.to_string())
+        read_json_body(
+            &mut response,
+            API_TOKEN_RESPONSE_BODY_LIMIT_BYTES,
+            parse_context,
+        )
+        .await
     }
 
     async fn get_json<T: serde::de::DeserializeOwned>(
@@ -333,7 +424,7 @@ impl ApiClient {
         parse_context: &str,
     ) -> Result<T> {
         let url = format!("{}{}", self.base_url, path);
-        let response = self
+        let mut response = self
             .client
             .get(&url)
             .bearer_auth(access_token)
@@ -343,7 +434,7 @@ impl ApiClient {
 
         if !response.status().is_success() {
             let status = response.status();
-            let body = response.text().await.unwrap_or_default();
+            let body = read_error_body(&mut response).await?;
             return Err(ApiErrorDetail {
                 operation: error_prefix.to_string(),
                 status: status.as_u16(),
@@ -352,10 +443,7 @@ impl ApiClient {
             .into());
         }
 
-        response
-            .json::<T>()
-            .await
-            .with_context(|| parse_context.to_string())
+        read_json_body(&mut response, API_SUCCESS_BODY_LIMIT_BYTES, parse_context).await
     }
 
     async fn post_json<T: serde::de::DeserializeOwned>(
@@ -368,7 +456,7 @@ impl ApiClient {
         parse_context: &str,
     ) -> Result<T> {
         let url = format!("{}{}", self.base_url, path);
-        let response = self
+        let mut response = self
             .client
             .post(&url)
             .bearer_auth(access_token)
@@ -379,7 +467,7 @@ impl ApiClient {
 
         if !response.status().is_success() {
             let status = response.status();
-            let body = response.text().await.unwrap_or_default();
+            let body = read_error_body(&mut response).await?;
             return Err(ApiErrorDetail {
                 operation: error_prefix.to_string(),
                 status: status.as_u16(),
@@ -388,10 +476,7 @@ impl ApiClient {
             .into());
         }
 
-        response
-            .json::<T>()
-            .await
-            .with_context(|| parse_context.to_string())
+        read_json_body(&mut response, API_SUCCESS_BODY_LIMIT_BYTES, parse_context).await
     }
 
     async fn put_json<T: serde::de::DeserializeOwned>(
@@ -404,7 +489,7 @@ impl ApiClient {
         parse_context: &str,
     ) -> Result<T> {
         let url = format!("{}{}", self.base_url, path);
-        let response = self
+        let mut response = self
             .client
             .put(&url)
             .bearer_auth(access_token)
@@ -415,7 +500,7 @@ impl ApiClient {
 
         if !response.status().is_success() {
             let status = response.status();
-            let body = response.text().await.unwrap_or_default();
+            let body = read_error_body(&mut response).await?;
             return Err(ApiErrorDetail {
                 operation: error_prefix.to_string(),
                 status: status.as_u16(),
@@ -424,16 +509,15 @@ impl ApiClient {
             .into());
         }
 
-        response
-            .json::<T>()
-            .await
-            .with_context(|| parse_context.to_string())
+        read_json_body(&mut response, API_SUCCESS_BODY_LIMIT_BYTES, parse_context).await
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
 
     #[test]
     fn api_client_allows_https_servers() {
@@ -455,5 +539,84 @@ mod tests {
     fn api_client_allows_loopback_http_servers() {
         assert!(ApiClient::new("http://127.0.0.1:8080").is_ok());
         assert!(ApiClient::new("http://localhost:8080").is_ok());
+    }
+
+    #[test]
+    fn api_client_allows_ipv6_loopback_http_server() {
+        assert!(ApiClient::new("http://[::1]:8080").is_ok());
+    }
+
+    #[test]
+    fn api_client_rejects_non_loopback_ipv6_http_server() {
+        assert!(ApiClient::new("http://[2001:db8::1]:8080").is_err());
+    }
+
+    #[test]
+    fn api_client_rejects_query_and_fragment() {
+        for url in [
+            "https://vault.example.com?query=1",
+            "https://vault.example.com#fragment",
+        ] {
+            assert!(
+                ApiClient::new(url).is_err(),
+                "URL should be rejected: {url}"
+            );
+        }
+    }
+
+    #[test]
+    fn encode_path_segment_encodes_reserved_characters_and_rejects_empty() {
+        assert_eq!(
+            encode_path_segment("../admin?x=1#frag").expect("encode ID"),
+            "..%2Fadmin%3Fx=1%23frag"
+        );
+        assert!(encode_path_segment("").is_err());
+    }
+
+    #[tokio::test]
+    async fn read_bounded_body_enforces_limit_and_accepts_exact_limit() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/over"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("12345"))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/exact"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("1234"))
+            .mount(&server)
+            .await;
+
+        let client = reqwest::Client::new();
+        let mut over_response = client
+            .get(format!("{}/over", server.uri()))
+            .send()
+            .await
+            .expect("over-limit response");
+        let (body, truncated) = read_bounded_body(&mut over_response, 4)
+            .await
+            .expect("read over-limit body");
+        assert_eq!(body.as_slice(), b"1234");
+        assert!(truncated);
+
+        let mut exact_response = client
+            .get(format!("{}/exact", server.uri()))
+            .send()
+            .await
+            .expect("exact-limit response");
+        let (body, truncated) = read_bounded_body(&mut exact_response, 4)
+            .await
+            .expect("read exact-limit body");
+        assert_eq!(body.as_slice(), b"1234");
+        assert!(!truncated);
+    }
+
+    #[test]
+    fn sanitize_error_body_snippet_escapes_control_characters() {
+        let sanitized = sanitize_error_body_snippet(b"line\nnul\0escape\x1b[31m");
+        assert_eq!(sanitized, "line\\nnul\\u{0}escape\\u{1b}[31m");
+        assert!(!sanitized.contains('\n'));
+        assert!(!sanitized.contains('\0'));
+        assert!(!sanitized.contains('\x1b'));
     }
 }
